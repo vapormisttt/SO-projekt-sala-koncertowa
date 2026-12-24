@@ -53,3 +53,8 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Binaria i logi projektu
+bin/*
+!bin/.gitkeep
+logi/*.log
