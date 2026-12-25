@@ -13,12 +13,14 @@ OBIEKTY := $(ZRODLA:.c=.o)
 
 PROGRAMY :=
 
-.PHONY: all clean
+.PHONY: all clean test-kompilacji
 
-all: $(KAT_BIN) $(KAT_LOGI) $(PROGRAMY)
+all: $(KAT_BIN) $(KAT_LOGI) $(OBIEKTY) $(PROGRAMY)
 	@if [ -z "$(ZRODLA)" ]; then \
 		echo "Brak plikow zrodlowych w $(KAT_SRC)/ - szkielet projektu gotowy."; \
 	fi
+
+test-kompilacji: $(OBIEKTY)
 
 $(KAT_BIN) $(KAT_LOGI):
 	mkdir -p $@
