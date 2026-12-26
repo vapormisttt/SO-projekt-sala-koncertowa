@@ -3,31 +3,37 @@ CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -D_XOPEN_SOURCE=700 -pthread -Iinclu
 LDFLAGS := -pthread
 
 KAT_SRC := src
+KAT_WSPOLNE := $(KAT_SRC)/wspolne
 KAT_INCLUDE := include
 KAT_BIN := bin
 KAT_LOGI := logi
 
+ZRODLA_WSPOLNE := $(wildcard $(KAT_WSPOLNE)/*.c)
 ZRODLA := $(wildcard $(KAT_SRC)/*.c)
 NAGLOWKI := $(wildcard $(KAT_INCLUDE)/*.h)
-OBIEKTY := $(ZRODLA:.c=.o)
+OBIEKTY_WSPOLNE := $(ZRODLA_WSPOLNE:.c=.o)
+OBIEKTY := $(OBIEKTY_WSPOLNE) $(ZRODLA:.c=.o)
 
 PROGRAMY :=
 
 .PHONY: all clean test-kompilacji
 
 all: $(KAT_BIN) $(KAT_LOGI) $(OBIEKTY) $(PROGRAMY)
-	@if [ -z "$(ZRODLA)" ]; then \
+	@if [ -z "$(ZRODLA_WSPOLNE)$(ZRODLA)" ]; then \
 		echo "Brak plikow zrodlowych w $(KAT_SRC)/ - szkielet projektu gotowy."; \
 	fi
 
-test-kompilacji: $(OBIEKTY)
+test-kompilacji: $(OBIEKTY_WSPOLNE)
 
 $(KAT_BIN) $(KAT_LOGI):
 	mkdir -p $@
+
+$(KAT_WSPOLNE)/%.o: $(KAT_WSPOLNE)/%.c $(NAGLOWKI)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(KAT_SRC)/%.o: $(KAT_SRC)/%.c $(NAGLOWKI)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OBIEKTY) $(KAT_SRC)/*.o
+	rm -f $(OBIEKTY) $(KAT_WSPOLNE)/*.o $(KAT_SRC)/*.o
 	find $(KAT_BIN) -mindepth 1 -maxdepth 1 ! -name '.gitkeep' -exec rm -rf {} +
