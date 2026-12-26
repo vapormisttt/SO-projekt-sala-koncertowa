@@ -26,4 +26,10 @@ typedef struct {
     char sciezka_logu[ROZMIAR_BUFORA_SCIEZKI];
 } KonfiguracjaSymulacji;
 
+void ustaw_konfiguracje_domyslna(KonfiguracjaSymulacji *konf);
+int wczytaj_konfiguracje_z_pliku(const char *sciezka, KonfiguracjaSymulacji *konf);
+int wczytaj_argumenty_cli(int argc, char *argv[], KonfiguracjaSymulacji *konf);
+int sprawdz_limit_procesow(int wymagane_procesy);
+int waliduj_konfiguracje(const KonfiguracjaSymulacji *konf);
+
 #endif
