@@ -13,6 +13,15 @@
 #define LICZBA_PROCESOW_STALYCH 6
 #define TOLERANCJA_SUMY_PROCENTOW 0.01
 
+static void usun_koniec_linii(char *linia)
+{
+    size_t dlugosc = strlen(linia);
+
+    while (dlugosc > 0 && (linia[dlugosc - 1] == '\n' || linia[dlugosc - 1] == '\r')) {
+        linia[--dlugosc] = '\0';
+    }
+}
+
 static char *przytnij_spacje(char *tekst)
 {
     char *koniec;
@@ -195,9 +204,9 @@ static int ustaw_parametr(KonfiguracjaSymulacji *konf, const char *klucz, const 
 
     if (blad != BLAD_BRAK) {
         if (numer_linii > 0) {
-            snprintf(komunikat, sizeof(komunikat), "niepoprawna wartosc '%s' dla parametru '%s' w linii %d", wartosc, klucz, numer_linii);
+            snprintf(komunikat, sizeof(komunikat), "niepoprawna liczba '%s' dla klucza '%s' w linii %d", wartosc, klucz, numer_linii);
         } else {
-            snprintf(komunikat, sizeof(komunikat), "niepoprawna wartosc '%s' dla parametru '%s'", wartosc, klucz);
+            snprintf(komunikat, sizeof(komunikat), "niepoprawna liczba '%s' dla parametru '%s'", wartosc, klucz);
         }
         return zglos_wyjatek(blad, komunikat);
     }
@@ -306,6 +315,7 @@ int wczytaj_konfiguracje_z_pliku(const char *sciezka, KonfiguracjaSymulacji *kon
             return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, komunikat);
         }
 
+        usun_koniec_linii(linia);
         klucz = przytnij_spacje(linia);
         if (klucz[0] == '\0' || klucz[0] == '#' || klucz[0] == ';') {
             continue;
