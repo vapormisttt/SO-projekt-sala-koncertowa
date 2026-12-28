@@ -3,6 +3,7 @@
 #include "stale.h"
 
 #include <errno.h>
+#include <limits.h>
 
 static int zbuduj_flagi_ipc(int flagi)
 {
@@ -115,8 +116,8 @@ int ustaw_wartosc_semafora(int semid, int numer_semafora, int wartosc)
 {
     union semun argument;
 
-    if (semid < 0 || numer_semafora < 0) {
-        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny semid lub numer semafora");
+    if (semid < 0 || numer_semafora < 0 || wartosc < 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny semid, numer semafora lub wartosc");
     }
 
     argument.val = wartosc;
@@ -132,7 +133,7 @@ int operuj_semaforem(int semid, int numer_semafora, short operacja, short flagi)
 {
     struct sembuf op;
 
-    if (semid < 0 || numer_semafora < 0) {
+    if (semid < 0 || numer_semafora < 0 || numer_semafora > USHRT_MAX) {
         return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny semid lub numer semafora");
     }
 
@@ -190,7 +191,7 @@ int wyslij_komunikat(int msqid, const KomunikatIPC *komunikat, int flagi)
         return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne argumenty wyslij_komunikat");
     }
 
-    if (msgsnd(msqid, komunikat, ROZMIAR_DANYCH_KOMUNIKATU, flagi) == -1) {
+    if (msgsnd(msqid, komunikat, ROZMIAR_TRESCI_KOMUNIKATU, flagi) == -1) {
         int kod_errno = errno;
 
         if (kod_errno == EINTR) {
@@ -211,11 +212,14 @@ int wyslij_komunikat(int msqid, const KomunikatIPC *komunikat, int flagi)
 
 int odbierz_komunikat(int msqid, KomunikatIPC *komunikat, long typ, int flagi)
 {
+    ssize_t odebrane;
+
     if (msqid < 0 || komunikat == NULL) {
         return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne argumenty odbierz_komunikat");
     }
 
-    if (msgrcv(msqid, komunikat, ROZMIAR_DANYCH_KOMUNIKATU, typ, flagi) == -1) {
+    odebrane = msgrcv(msqid, komunikat, ROZMIAR_TRESCI_KOMUNIKATU, typ, flagi);
+    if (odebrane == -1) {
         int kod_errno = errno;
 
         if (kod_errno == EINTR) {

@@ -3,6 +3,7 @@
 
 #include "stale.h"
 
+#include <stddef.h>
 #include <sys/types.h>
 
 #define MTYPE_REZERWACJA 1L
@@ -44,6 +45,9 @@ typedef struct {
     char opis[ROZMIAR_OPISU_KOMUNIKATU];
 } KomunikatIPC;
 
-#define ROZMIAR_DANYCH_KOMUNIKATU (sizeof(KomunikatIPC) - sizeof(long))
+#define ROZMIAR_TRESCI_KOMUNIKATU (sizeof(KomunikatIPC) - sizeof(long))
+
+_Static_assert(offsetof(KomunikatIPC, typ) == 0, "pole typ musi byc na poczatku KomunikatIPC");
+_Static_assert(sizeof(KomunikatIPC) > sizeof(long), "rozmiar KomunikatIPC musi przekraczac sizeof(long)");
 
 #endif
