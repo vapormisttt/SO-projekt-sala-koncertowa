@@ -295,6 +295,10 @@ int oblicz_rzad_i_numer_miejsca(int indeks_parteru, int miejsca_na_rzad, int *rz
         return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny indeks_parteru lub miejsca_na_rzad");
     }
 
+    if (indeks_parteru / miejsca_na_rzad >= LICZBA_RZEDOW_PARTERU) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "indeks_parteru wykracza poza zakres rzedow 1..12");
+    }
+
     *rzad = (indeks_parteru / miejsca_na_rzad) + 1;
     *numer = (indeks_parteru % miejsca_na_rzad) + 1;
 
