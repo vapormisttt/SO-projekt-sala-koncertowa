@@ -264,3 +264,198 @@ int odblokuj_loze(PamiecDzielona *pam, int id_lozy)
 
     return odblokuj_muteks(&pam->loze[id_lozy].blokada, "pthread_mutex_unlock(loza)");
 }
+
+double pobierz_cene_bazowa_strefy(const KonfiguracjaSymulacji *konf, StrefaSali strefa)
+{
+    if (konf == NULL) {
+        zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "wskaznik konfiguracji jest NULL");
+        return -1.0;
+    }
+
+    switch (strefa) {
+    case PARTER:
+        return konf->cena_parter;
+    case BALKON:
+        return konf->cena_balkon;
+    case LOZA:
+        return konf->cena_loza;
+    default:
+        zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "nieznana strefa sali");
+        return -1.0;
+    }
+}
+
+int oblicz_rzad_i_numer_miejsca(int indeks_parteru, int miejsca_na_rzad, int *rzad, int *numer)
+{
+    if (rzad == NULL || numer == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "wskaznik rzad lub numer jest NULL");
+    }
+
+    if (indeks_parteru < 0 || miejsca_na_rzad <= 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny indeks_parteru lub miejsca_na_rzad");
+    }
+
+    *rzad = (indeks_parteru / miejsca_na_rzad) + 1;
+    *numer = (indeks_parteru % miejsca_na_rzad) + 1;
+
+    return BLAD_BRAK;
+}
+
+int inicjalizuj_sale(PamiecDzielona *pam, const KonfiguracjaSymulacji *konf)
+{
+    long long miejsca_razem;
+    int miejsca_na_rzad;
+    int idx = 0;
+    int i;
+    int l;
+    int s;
+    double cena_parter;
+    double cena_balkon;
+    double cena_loza;
+
+    if (pam == NULL || konf == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "wskaznik pamieci lub konfiguracji jest NULL");
+    }
+
+    if (konf->liczba_miejsc_parteru <= 0 || konf->liczba_miejsc_parteru % LICZBA_RZEDOW_PARTERU != 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "liczba_miejsc_parteru musi byc dodatnia i podzielna przez 12");
+    }
+
+    if (konf->liczba_miejsc_balkonu < 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "liczba_miejsc_balkonu nie moze byc ujemna");
+    }
+
+    if (konf->liczba_loz <= 0 || konf->liczba_loz > LICZBA_LOZ) {
+        return zglos_wyjatek(BLAD_LIMIT_PRZEKROCZONY, "liczba_loz musi miescic sie w zakresie [1, LICZBA_LOZ]");
+    }
+
+    if (konf->liczba_miejsc_w_lozy <= 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "liczba_miejsc_w_lozy musi byc dodatnia");
+    }
+
+    miejsca_razem = (long long)konf->liczba_miejsc_parteru
+        + (long long)konf->liczba_miejsc_balkonu
+        + (long long)konf->liczba_loz * (long long)konf->liczba_miejsc_w_lozy;
+    if (miejsca_razem <= 0 || miejsca_razem > MAKS_LICZBA_MIEJSC) {
+        return zglos_wyjatek(BLAD_LIMIT_PRZEKROCZONY, "laczna liczba miejsc przekracza MAKS_LICZBA_MIEJSC");
+    }
+
+    cena_parter = pobierz_cene_bazowa_strefy(konf, PARTER);
+    cena_balkon = pobierz_cene_bazowa_strefy(konf, BALKON);
+    cena_loza = pobierz_cene_bazowa_strefy(konf, LOZA);
+    if (cena_parter <= 0.0 || cena_balkon <= 0.0 || cena_loza <= 0.0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "ceny bazowe stref musza byc dodatnie");
+    }
+
+    pam->konfiguracja = *konf;
+    pam->liczba_miejsc = (int)miejsca_razem;
+    pam->liczba_loz = konf->liczba_loz;
+
+    miejsca_na_rzad = konf->liczba_miejsc_parteru / LICZBA_RZEDOW_PARTERU;
+    for (i = 0; i < konf->liczba_miejsc_parteru; i++) {
+        int rzad = 0;
+        int numer = 0;
+        int blad = oblicz_rzad_i_numer_miejsca(i, miejsca_na_rzad, &rzad, &numer);
+
+        if (blad != BLAD_BRAK) {
+            return blad;
+        }
+
+        pam->miejsca[idx].id = idx;
+        pam->miejsca[idx].strefa = PARTER;
+        pam->miejsca[idx].rzad = rzad;
+        pam->miejsca[idx].numer_w_rzedzie = numer;
+        pam->miejsca[idx].status = WOLNE;
+        pam->miejsca[idx].wlasciciel_pid = 0;
+        pam->miejsca[idx].cena_nominalna = cena_parter;
+        idx++;
+    }
+
+    for (i = 0; i < konf->liczba_miejsc_balkonu; i++) {
+        pam->miejsca[idx].id = idx;
+        pam->miejsca[idx].strefa = BALKON;
+        pam->miejsca[idx].rzad = 1;
+        pam->miejsca[idx].numer_w_rzedzie = i + 1;
+        pam->miejsca[idx].status = WOLNE;
+        pam->miejsca[idx].wlasciciel_pid = 0;
+        pam->miejsca[idx].cena_nominalna = cena_balkon;
+        idx++;
+    }
+
+    for (l = 0; l < konf->liczba_loz; l++) {
+        pam->loze[l].id_lozy = l;
+        pam->loze[l].id_pierwszego_miejsca = idx;
+        pam->loze[l].liczba_miejsc = konf->liczba_miejsc_w_lozy;
+
+        for (s = 0; s < konf->liczba_miejsc_w_lozy; s++) {
+            pam->miejsca[idx].id = idx;
+            pam->miejsca[idx].strefa = LOZA;
+            pam->miejsca[idx].rzad = l + 1;
+            pam->miejsca[idx].numer_w_rzedzie = s + 1;
+            pam->miejsca[idx].status = WOLNE;
+            pam->miejsca[idx].wlasciciel_pid = 0;
+            pam->miejsca[idx].cena_nominalna = cena_loza;
+            idx++;
+        }
+    }
+
+    return inicjalizuj_blokady_miejsc(pam);
+}
+
+int oblicz_liczbe_wolnych_miejsc(const PamiecDzielona *pam)
+{
+    int wolne = 0;
+    int i;
+
+    if (pam == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "wskaznik PamiecDzielona jest NULL");
+    }
+
+    if (pam->liczba_miejsc < 0 || pam->liczba_miejsc > MAKS_LICZBA_MIEJSC) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawna liczba_miejsc w pamieci dzielonej");
+    }
+
+    for (i = 0; i < pam->liczba_miejsc; i++) {
+        if (pam->miejsca[i].status == WOLNE) {
+            wolne++;
+        }
+    }
+
+    return wolne;
+}
+
+int czy_sala_pelna(const PamiecDzielona *pam)
+{
+    int wolne = oblicz_liczbe_wolnych_miejsc(pam);
+
+    if (wolne < 0) {
+        return wolne;
+    }
+
+    return (wolne == 0) ? 1 : 0;
+}
+
+int znajdz_wolne_miejsce_w_strefie(const PamiecDzielona *pam, StrefaSali strefa)
+{
+    int i;
+
+    if (pam == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "wskaznik PamiecDzielona jest NULL");
+    }
+
+    if (pam->liczba_miejsc < 0 || pam->liczba_miejsc > MAKS_LICZBA_MIEJSC) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawna liczba_miejsc w pamieci dzielonej");
+    }
+
+    if (strefa != PARTER && strefa != BALKON && strefa != LOZA) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "nieznana strefa sali");
+    }
+
+    for (i = 0; i < pam->liczba_miejsc; i++) {
+        if (pam->miejsca[i].strefa == strefa && pam->miejsca[i].status == WOLNE) {
+            return pam->miejsca[i].id;
+        }
+    }
+
+    return BLAD_BRAK_BILETOW;
+}
