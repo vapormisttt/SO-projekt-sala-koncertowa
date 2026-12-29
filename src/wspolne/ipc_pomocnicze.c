@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <unistd.h>
 
 static int zbuduj_flagi_ipc(int flagi)
 {
@@ -247,6 +248,94 @@ int usun_kolejke(int msqid)
     if (msgctl(msqid, IPC_RMID, NULL) == -1) {
         zglos_blad_systemowy("msgctl(IPC_RMID)");
         return BLAD_IPC;
+    }
+
+    return BLAD_BRAK;
+}
+
+int utworz_kanal_gotowosci(int deskryptory[2])
+{
+    if (deskryptory == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "tablica deskryptorow kanalu jest NULL");
+    }
+
+    if (pipe(deskryptory) == -1) {
+        zglos_blad_systemowy("pipe(kanal_gotowosci)");
+        return BLAD_IPC;
+    }
+
+    return BLAD_BRAK;
+}
+
+int zglos_gotowosc_procesu(int fd_zapisu, pid_t pid)
+{
+    const char *bufor = (const char *)&pid;
+    size_t zapisano = 0;
+
+    if (fd_zapisu < 0 || pid <= 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny deskryptor zapisu lub PID procesu");
+    }
+
+    while (zapisano < sizeof(pid)) {
+        ssize_t wynik = write(fd_zapisu, bufor + zapisano, sizeof(pid) - zapisano);
+        if (wynik < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            zglos_blad_systemowy("write(kanal_gotowosci)");
+            return BLAD_IO;
+        }
+        zapisano += (size_t)wynik;
+    }
+
+    return BLAD_BRAK;
+}
+
+int oczekuj_na_gotowosc_dzieci(int fd_odczytu, int liczba_procesow)
+{
+    int i;
+
+    if (fd_odczytu < 0 || liczba_procesow < 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny deskryptor odczytu lub liczba procesow");
+    }
+
+    for (i = 0; i < liczba_procesow; i++) {
+        pid_t pid = 0;
+        char *bufor = (char *)&pid;
+        size_t odczytano = 0;
+
+        while (odczytano < sizeof(pid)) {
+            ssize_t wynik = read(fd_odczytu, bufor + odczytano, sizeof(pid) - odczytano);
+            if (wynik < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                zglos_blad_systemowy("read(kanal_gotowosci)");
+                return BLAD_IO;
+            }
+            if (wynik == 0) {
+                return zglos_wyjatek(BLAD_IPC, "kanal gotowosci zamkniety przed zgloszeniem wszystkich procesow");
+            }
+            odczytano += (size_t)wynik;
+        }
+
+        if (pid <= 0) {
+            return zglos_wyjatek(BLAD_IPC, "odebrano niepoprawny PID z kanalu gotowosci");
+        }
+    }
+
+    return BLAD_BRAK;
+}
+
+int zamknij_deskryptor_kanalu(int fd)
+{
+    if (fd < 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny deskryptor kanalu do zamkniecia");
+    }
+
+    if (close(fd) == -1) {
+        zglos_blad_systemowy("close(kanal_gotowosci)");
+        return BLAD_IO;
     }
 
     return BLAD_BRAK;

@@ -35,4 +35,9 @@ int wyslij_komunikat(int msqid, const KomunikatIPC *komunikat, int flagi);
 int odbierz_komunikat(int msqid, KomunikatIPC *komunikat, long typ, int flagi);
 int usun_kolejke(int msqid);
 
+int utworz_kanal_gotowosci(int deskryptory[2]);
+int zglos_gotowosc_procesu(int fd_zapisu, pid_t pid);
+int oczekuj_na_gotowosc_dzieci(int fd_odczytu, int liczba_procesow);
+int zamknij_deskryptor_kanalu(int fd);
+
 #endif
