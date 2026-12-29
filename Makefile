@@ -5,6 +5,7 @@ LDFLAGS := -pthread
 KAT_SRC := src
 KAT_WSPOLNE := $(KAT_SRC)/wspolne
 KAT_INCLUDE := include
+KAT_TESTS := tests
 KAT_BIN := bin
 KAT_LOGI := logi
 
@@ -16,7 +17,7 @@ OBIEKTY := $(OBIEKTY_WSPOLNE) $(ZRODLA:.c=.o)
 
 PROGRAMY :=
 
-.PHONY: all clean test-kompilacji
+.PHONY: all clean test-kompilacji test-ipc
 
 all: $(KAT_BIN) $(KAT_LOGI) $(OBIEKTY) $(PROGRAMY)
 	@if [ -z "$(ZRODLA_WSPOLNE)$(ZRODLA)" ]; then \
@@ -24,6 +25,13 @@ all: $(KAT_BIN) $(KAT_LOGI) $(OBIEKTY) $(PROGRAMY)
 	fi
 
 test-kompilacji: $(OBIEKTY_WSPOLNE)
+
+$(KAT_BIN)/test_ipc: $(KAT_TESTS)/test_ipc.c $(OBIEKTY_WSPOLNE) $(NAGLOWKI) | $(KAT_BIN)
+	$(CC) $(CFLAGS) $< $(OBIEKTY_WSPOLNE) -o $@ $(LDFLAGS)
+
+test-ipc: $(KAT_BIN)/test_ipc $(KAT_LOGI)
+	./$(KAT_BIN)/test_ipc
+	ipcs -m -s -q
 
 $(KAT_BIN) $(KAT_LOGI):
 	mkdir -p $@
