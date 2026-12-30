@@ -2,11 +2,13 @@
 #include "ipc_pomocnicze.h"
 #include "komunikaty.h"
 #include "logowanie.h"
+#include "sala.h"
 #include "stale.h"
 #include "struktury_ipc.h"
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +68,242 @@ static int parsuj_parametr_int(const char *tekst, int min_wartosc, int *wynik, c
 
     *wynik = (int)wartosc;
     return BLAD_BRAK;
+}
+
+static int zarezerwuj_tymczasowo_fotel(PamiecDzielona *pam, int id_miejsca, pid_t pid_klienta, double *cena_wyj)
+{
+    int blad;
+
+    if (pam == NULL || pid_klienta <= 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawna pamiec lub PID klienta przy rezerwacji fotela");
+    }
+
+    blad = sprobuj_zablokowac_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    if (pam->miejsca[id_miejsca].status != WOLNE) {
+        if (odblokuj_fotel(pam, id_miejsca) != BLAD_BRAK) {
+            return BLAD_SYSTEMOWY;
+        }
+        return BLAD_MIEJSCE_NIEDOSTEPNE;
+    }
+
+    pam->miejsca[id_miejsca].status = TYMCZASOWO_ZAREZERWOWANE;
+    pam->miejsca[id_miejsca].wlasciciel_pid = pid_klienta;
+    if (cena_wyj != NULL) {
+        *cena_wyj = pam->miejsca[id_miejsca].cena_nominalna;
+    }
+
+    return odblokuj_fotel(pam, id_miejsca);
+}
+
+static int zarezerwuj_tymczasowo_loze(PamiecDzielona *pam, int id_lozy, pid_t pid_klienta, double *cena_wyj)
+{
+    int pierwszy;
+    int liczba;
+    int zablokowane = 0;
+    int i;
+    int blad;
+    int wynik = BLAD_BRAK;
+    double suma_ceny = 0.0;
+
+    if (pam == NULL || pid_klienta <= 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawna pamiec lub PID klienta przy rezerwacji lozy");
+    }
+
+    blad = sprobuj_zablokowac_loze(pam, id_lozy);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    pierwszy = pam->loze[id_lozy].id_pierwszego_miejsca;
+    liczba = pam->loze[id_lozy].liczba_miejsc;
+
+    if (pierwszy < 0 || liczba <= 0 || pierwszy > pam->liczba_miejsc || liczba > pam->liczba_miejsc - pierwszy) {
+        wynik = zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny zakres miejsc w lozy");
+        goto odblokuj;
+    }
+
+    for (i = 0; i < liczba; i++) {
+        blad = sprobuj_zablokowac_fotel(pam, pierwszy + i);
+        if (blad != BLAD_BRAK) {
+            wynik = blad;
+            goto odblokuj;
+        }
+        zablokowane++;
+    }
+
+    for (i = 0; i < liczba; i++) {
+        if (pam->miejsca[pierwszy + i].status != WOLNE) {
+            wynik = BLAD_MIEJSCE_NIEDOSTEPNE;
+            goto odblokuj;
+        }
+    }
+
+    for (i = 0; i < liczba; i++) {
+        pam->miejsca[pierwszy + i].status = TYMCZASOWO_ZAREZERWOWANE;
+        pam->miejsca[pierwszy + i].wlasciciel_pid = pid_klienta;
+        suma_ceny += pam->miejsca[pierwszy + i].cena_nominalna;
+    }
+
+    if (cena_wyj != NULL) {
+        *cena_wyj = suma_ceny;
+    }
+
+odblokuj:
+    for (i = zablokowane - 1; i >= 0; i--) {
+        if (odblokuj_fotel(pam, pierwszy + i) != BLAD_BRAK && wynik == BLAD_BRAK) {
+            wynik = BLAD_SYSTEMOWY;
+        }
+    }
+    if (odblokuj_loze(pam, id_lozy) != BLAD_BRAK && wynik == BLAD_BRAK) {
+        wynik = BLAD_SYSTEMOWY;
+    }
+
+    return wynik;
+}
+
+static int oplac_rezerwacje(PamiecDzielona *pam, int id_miejsca, pid_t pid_klienta, double *cena_wyj)
+{
+    int blad;
+    int kod_blokady;
+    double cena;
+
+    if (pam == NULL || pid_klienta <= 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawna pamiec lub PID klienta przy oplacie");
+    }
+
+    blad = zablokuj_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    if (pam->miejsca[id_miejsca].status == WOLNE) {
+        if (odblokuj_fotel(pam, id_miejsca) != BLAD_BRAK) {
+            return BLAD_SYSTEMOWY;
+        }
+        return BLAD_REZERWACJA_WYGASLA;
+    }
+
+    if (pam->miejsca[id_miejsca].status != TYMCZASOWO_ZAREZERWOWANE
+        || pam->miejsca[id_miejsca].wlasciciel_pid != pid_klienta) {
+        if (odblokuj_fotel(pam, id_miejsca) != BLAD_BRAK) {
+            return BLAD_SYSTEMOWY;
+        }
+        return BLAD_MIEJSCE_NIEDOSTEPNE;
+    }
+
+    pam->miejsca[id_miejsca].status = SPRZEDANE;
+    cena = pam->miejsca[id_miejsca].cena_nominalna;
+
+    blad = odblokuj_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    kod_blokady = pthread_mutex_lock(&pam->statystyki.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    pam->statystyki.sprzedane++;
+    pam->statystyki.przychod_kasa += cena;
+
+    kod_blokady = pthread_mutex_unlock(&pam->statystyki.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    if (cena_wyj != NULL) {
+        *cena_wyj = cena;
+    }
+
+    return BLAD_BRAK;
+}
+
+static void wyslij_odpowiedz(int msqid, const KomunikatIPC *zlecenie, int status, double cena, const char *opis)
+{
+    KomunikatIPC odp;
+
+    if (zlecenie->nadawca_pid <= 0) {
+        return;
+    }
+
+    memset(&odp, 0, sizeof(odp));
+    odp.typ = (long)zlecenie->nadawca_pid;
+    odp.nadawca_pid = getpid();
+    odp.typ_zlecenia = ZLECENIE_ODPOWIEDZ;
+    odp.id_miejsca = zlecenie->id_miejsca;
+    odp.id_lozy = zlecenie->id_lozy;
+    odp.cena = cena;
+    odp.status_odpowiedzi = status;
+    if (opis != NULL) {
+        snprintf(odp.opis, sizeof(odp.opis), "%s", opis);
+    }
+
+    if (wyslij_komunikat(msqid, &odp, IPC_NOWAIT) != BLAD_BRAK) {
+        zapisz_log("REZERWACJA", "nie udalo sie wyslac odpowiedzi do PID %ld (status=%d)",
+            (long)zlecenie->nadawca_pid, status);
+    }
+}
+
+static void obsluz_zlecenie(PamiecDzielona *pam, int msqid, const KomunikatIPC *komunikat)
+{
+    double cena = 0.0;
+    int status;
+
+    switch (komunikat->typ_zlecenia) {
+    case ZLECENIE_REZERWACJA:
+        if (komunikat->id_miejsca >= 0) {
+            status = zarezerwuj_tymczasowo_fotel(pam, komunikat->id_miejsca, komunikat->nadawca_pid, &cena);
+            if (status == BLAD_BRAK) {
+                zapisz_log("REZERWACJA", "tymczasowo zarezerwowano fotel id=%d dla PID %ld (cena=%.2f)",
+                    komunikat->id_miejsca, (long)komunikat->nadawca_pid, cena);
+                wyslij_odpowiedz(msqid, komunikat, status, cena, "fotel zarezerwowany");
+            } else {
+                zapisz_log("REZERWACJA", "odmowa rezerwacji fotela id=%d dla PID %ld (kod=%d)",
+                    komunikat->id_miejsca, (long)komunikat->nadawca_pid, status);
+                wyslij_odpowiedz(msqid, komunikat, status, 0.0, "fotel niedostepny");
+            }
+        } else if (komunikat->id_lozy >= 0) {
+            status = zarezerwuj_tymczasowo_loze(pam, komunikat->id_lozy, komunikat->nadawca_pid, &cena);
+            if (status == BLAD_BRAK) {
+                zapisz_log("REZERWACJA", "tymczasowo zarezerwowano loze id=%d dla PID %ld (cena=%.2f)",
+                    komunikat->id_lozy, (long)komunikat->nadawca_pid, cena);
+                wyslij_odpowiedz(msqid, komunikat, status, cena, "loza zarezerwowana");
+            } else {
+                zapisz_log("REZERWACJA", "odmowa rezerwacji lozy id=%d dla PID %ld (kod=%d)",
+                    komunikat->id_lozy, (long)komunikat->nadawca_pid, status);
+                wyslij_odpowiedz(msqid, komunikat, status, 0.0, "loza niedostepna");
+            }
+        } else {
+            wyslij_odpowiedz(msqid, komunikat, BLAD_NIEPRAWIDLOWY_ARGUMENT, 0.0, "brak id miejsca i lozy");
+        }
+        break;
+    case ZLECENIE_OPLATA:
+        status = oplac_rezerwacje(pam, komunikat->id_miejsca, komunikat->nadawca_pid, &cena);
+        if (status == BLAD_BRAK) {
+            zapisz_log("REZERWACJA", "oplacono rezerwacje fotela id=%d przez PID %ld (cena=%.2f)",
+                komunikat->id_miejsca, (long)komunikat->nadawca_pid, cena);
+            wyslij_odpowiedz(msqid, komunikat, status, cena, "rezerwacja oplacona");
+        } else {
+            zapisz_log("REZERWACJA", "odmowa oplaty fotela id=%d dla PID %ld (kod=%d)",
+                komunikat->id_miejsca, (long)komunikat->nadawca_pid, status);
+            wyslij_odpowiedz(msqid, komunikat, status, 0.0, "oplata odrzucona");
+        }
+        break;
+    default:
+        zapisz_log("REZERWACJA", "nieobslugiwane zlecenie typ=%d od PID %ld",
+            (int)komunikat->typ_zlecenia, (long)komunikat->nadawca_pid);
+        wyslij_odpowiedz(msqid, komunikat, BLAD_NIEPRAWIDLOWY_ARGUMENT, 0.0, "nieobslugiwane zlecenie");
+        break;
+    }
 }
 
 int main(int argc, char *argv[])
@@ -158,8 +396,7 @@ int main(int argc, char *argv[])
             break;
         }
 
-        zapisz_log("REZERWACJA", "odebrano zlecenie typ=%d od PID %ld (id_miejsca=%d)",
-            (int)komunikat.typ_zlecenia, (long)komunikat.nadawca_pid, komunikat.id_miejsca);
+        obsluz_zlecenie(pam, msqid, &komunikat);
     }
 
 sprzatanie:
