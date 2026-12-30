@@ -33,7 +33,72 @@ static volatile sig_atomic_t zakoncz_prace = 0;
 static int zakoncz_watek_czyszczacy = 0;
 static WpisRezerwacji aktywne_rezerwacje[MAKS_LICZBA_MIEJSC];
 static pthread_mutex_t muteks_listy_rez = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t warunek_listy_rez = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t warunek_listy_rez;
+static int warunek_zainicjalizowany = 0;
+
+static int inicjalizuj_warunek_rezerwacji(void)
+{
+    pthread_condattr_t atrybuty;
+    int kod = pthread_condattr_init(&atrybuty);
+
+    if (kod != 0) {
+        errno = kod;
+        zglos_blad_systemowy("pthread_condattr_init(warunek_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    kod = pthread_condattr_setclock(&atrybuty, CLOCK_MONOTONIC);
+    if (kod != 0) {
+        errno = kod;
+        zglos_blad_systemowy("pthread_condattr_setclock(CLOCK_MONOTONIC)");
+        kod = pthread_condattr_destroy(&atrybuty);
+        if (kod != 0) {
+            errno = kod;
+            zglos_ostrzezenie_systemowe("pthread_condattr_destroy");
+        }
+        return BLAD_SYSTEMOWY;
+    }
+
+    kod = pthread_cond_init(&warunek_listy_rez, &atrybuty);
+    if (kod != 0) {
+        errno = kod;
+        zglos_blad_systemowy("pthread_cond_init(warunek_listy_rez)");
+        kod = pthread_condattr_destroy(&atrybuty);
+        if (kod != 0) {
+            errno = kod;
+            zglos_ostrzezenie_systemowe("pthread_condattr_destroy");
+        }
+        return BLAD_SYSTEMOWY;
+    }
+
+    warunek_zainicjalizowany = 1;
+    kod = pthread_condattr_destroy(&atrybuty);
+    if (kod != 0) {
+        errno = kod;
+        zglos_ostrzezenie_systemowe("pthread_condattr_destroy");
+    }
+
+    return BLAD_BRAK;
+}
+
+static int zniszcz_warunek_rezerwacji(void)
+{
+    int kod;
+
+    if (!warunek_zainicjalizowany) {
+        return BLAD_BRAK;
+    }
+
+    kod = pthread_cond_destroy(&warunek_listy_rez);
+    warunek_zainicjalizowany = 0;
+    if (kod != 0) {
+        errno = kod;
+        zglos_blad_systemowy("pthread_cond_destroy(warunek_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
 
 static void obsluz_sygnal_zakonczenia(int sygnal)
 {
@@ -105,14 +170,16 @@ static int porownaj_timespec(const struct timespec *a, const struct timespec *b)
     return 0;
 }
 
+static int znajdz_najblizszy_indeks_bez_blokady(void);
+
 static int oblicz_czas_wygasniecia(int timeout_s, struct timespec *wynik)
 {
     if (wynik == NULL || timeout_s <= 0) {
         return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny timeout lub wskaznik czasu wygasniecia");
     }
 
-    if (clock_gettime(CLOCK_REALTIME, wynik) == -1) {
-        zglos_blad_systemowy("clock_gettime(CLOCK_REALTIME)");
+    if (clock_gettime(CLOCK_MONOTONIC, wynik) == -1) {
+        zglos_blad_systemowy("clock_gettime(CLOCK_MONOTONIC)");
         return BLAD_SYSTEMOWY;
     }
 
@@ -124,6 +191,8 @@ static int dodaj_rezerwacje_tymczasowa(int id_miejsca, int czy_loza, pid_t pid_k
 {
     int i;
     int wolny_indeks = -1;
+    int indeks_przed;
+    int czy_sygnalizowac = 0;
     int kod_blokady;
     int wynik = BLAD_BRAK;
     int znormalizowana_loza = czy_loza ? 1 : 0;
@@ -140,6 +209,8 @@ static int dodaj_rezerwacje_tymczasowa(int id_miejsca, int czy_loza, pid_t pid_k
         return BLAD_SYSTEMOWY;
     }
 
+    indeks_przed = znajdz_najblizszy_indeks_bez_blokady();
+
     for (i = 0; i < MAKS_LICZBA_MIEJSC; i++) {
         if (aktywne_rezerwacje[i].aktywna
             && aktywne_rezerwacje[i].id_miejsca == id_miejsca
@@ -155,16 +226,24 @@ static int dodaj_rezerwacje_tymczasowa(int id_miejsca, int czy_loza, pid_t pid_k
     if (wolny_indeks < 0) {
         wynik = zglos_wyjatek(BLAD_LIMIT_PRZEKROCZONY, "brak wolnego miejsca na liscie aktywnych rezerwacji");
     } else {
+        if (indeks_przed < 0
+            || wolny_indeks == indeks_przed
+            || porownaj_timespec(czas_wygasniecia, &aktywne_rezerwacje[indeks_przed].czas_wygasniecia) < 0) {
+            czy_sygnalizowac = 1;
+        }
+
         aktywne_rezerwacje[wolny_indeks].id_miejsca = id_miejsca;
         aktywne_rezerwacje[wolny_indeks].czy_loza = znormalizowana_loza;
         aktywne_rezerwacje[wolny_indeks].pid_klienta = pid_klienta;
         aktywne_rezerwacje[wolny_indeks].czas_wygasniecia = *czas_wygasniecia;
         aktywne_rezerwacje[wolny_indeks].aktywna = 1;
 
-        kod_blokady = pthread_cond_signal(&warunek_listy_rez);
-        if (kod_blokady != 0) {
-            errno = kod_blokady;
-            zglos_ostrzezenie_systemowe("pthread_cond_signal(warunek_listy_rez)");
+        if (czy_sygnalizowac) {
+            kod_blokady = pthread_cond_signal(&warunek_listy_rez);
+            if (kod_blokady != 0) {
+                errno = kod_blokady;
+                zglos_ostrzezenie_systemowe("pthread_cond_signal(warunek_listy_rez)");
+            }
         }
     }
 
@@ -681,23 +760,26 @@ static void *watek_czyszczacy_rezerwacje(void *arg)
     }
 
     while (!zakoncz_watek_czyszczacy) {
-        int indeks = znajdz_najblizszy_indeks_bez_blokady();
+        int indeks;
         struct timespec teraz;
         struct timespec termin;
         WpisRezerwacji wygasla;
 
-        if (indeks < 0) {
+        while (!zakoncz_watek_czyszczacy && (indeks = znajdz_najblizszy_indeks_bez_blokady()) < 0) {
             kod_blokady = pthread_cond_wait(&warunek_listy_rez, &muteks_listy_rez);
             if (kod_blokady != 0) {
                 errno = kod_blokady;
                 zglos_blad_systemowy("pthread_cond_wait(warunek_listy_rez)");
-                break;
+                goto koniec_watku;
             }
-            continue;
         }
 
-        if (clock_gettime(CLOCK_REALTIME, &teraz) == -1) {
-            zglos_blad_systemowy("clock_gettime(CLOCK_REALTIME)");
+        if (zakoncz_watek_czyszczacy) {
+            break;
+        }
+
+        if (clock_gettime(CLOCK_MONOTONIC, &teraz) == -1) {
+            zglos_blad_systemowy("clock_gettime(CLOCK_MONOTONIC)");
             break;
         }
 
@@ -736,6 +818,8 @@ static void *watek_czyszczacy_rezerwacje(void *arg)
             return NULL;
         }
     }
+
+koniec_watku:
 
     kod_blokady = pthread_mutex_unlock(&muteks_listy_rez);
     if (kod_blokady != 0) {
@@ -836,6 +920,11 @@ int main(int argc, char *argv[])
 
     zapisz_log("REZERWACJA", "proces uruchomiony (shmid=%d, msqid=%d, semid=%d)", shmid, msqid, semid);
 
+    if (inicjalizuj_warunek_rezerwacji() != BLAD_BRAK) {
+        kod_wyjscia = KOD_WYJSCIA_BLAD_WATKU;
+        goto sprzatanie;
+    }
+
     kontekst.pam = pam;
     kontekst.msqid = msqid;
     kod_watku = pthread_create(&watek_czyszczacy, NULL, watek_czyszczacy_rezerwacje, &kontekst);
@@ -895,6 +984,9 @@ sprzatanie:
         if (zatrzymaj_watek_czyszczacy(watek_czyszczacy) != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
             kod_wyjscia = KOD_WYJSCIA_BLAD_WATKU;
         }
+    }
+    if (zniszcz_warunek_rezerwacji() != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
+        kod_wyjscia = KOD_WYJSCIA_BLAD_WATKU;
     }
     if (fd_gotowosci >= 0) {
         if (zamknij_deskryptor_kanalu(fd_gotowosci) != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
