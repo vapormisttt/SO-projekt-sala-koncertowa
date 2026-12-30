@@ -13,9 +13,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
+typedef struct {
+    int id_miejsca;
+    int czy_loza;
+    pid_t pid_klienta;
+    struct timespec czas_wygasniecia;
+    int aktywna;
+} WpisRezerwacji;
+
 static volatile sig_atomic_t zakoncz_prace = 0;
+static WpisRezerwacji aktywne_rezerwacje[MAKS_LICZBA_MIEJSC];
+static pthread_mutex_t muteks_listy_rez = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t warunek_listy_rez = PTHREAD_COND_INITIALIZER;
 
 static void obsluz_sygnal_zakonczenia(int sygnal)
 {
@@ -68,6 +80,196 @@ static int parsuj_parametr_int(const char *tekst, int min_wartosc, int *wynik, c
 
     *wynik = (int)wartosc;
     return BLAD_BRAK;
+}
+
+static int porownaj_timespec(const struct timespec *a, const struct timespec *b)
+{
+    if (a->tv_sec < b->tv_sec) {
+        return -1;
+    }
+    if (a->tv_sec > b->tv_sec) {
+        return 1;
+    }
+    if (a->tv_nsec < b->tv_nsec) {
+        return -1;
+    }
+    if (a->tv_nsec > b->tv_nsec) {
+        return 1;
+    }
+    return 0;
+}
+
+static int oblicz_czas_wygasniecia(int timeout_s, struct timespec *wynik)
+{
+    if (wynik == NULL || timeout_s <= 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny timeout lub wskaznik czasu wygasniecia");
+    }
+
+    if (clock_gettime(CLOCK_REALTIME, wynik) == -1) {
+        zglos_blad_systemowy("clock_gettime(CLOCK_REALTIME)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    wynik->tv_sec += (time_t)timeout_s;
+    return BLAD_BRAK;
+}
+
+static int dodaj_rezerwacje_tymczasowa(int id_miejsca, int czy_loza, pid_t pid_klienta, const struct timespec *czas_wygasniecia)
+{
+    int i;
+    int wolny_indeks = -1;
+    int kod_blokady;
+    int wynik = BLAD_BRAK;
+    int znormalizowana_loza = czy_loza ? 1 : 0;
+
+    if (id_miejsca < 0 || pid_klienta <= 0 || czas_wygasniecia == NULL
+        || czas_wygasniecia->tv_nsec < 0 || czas_wygasniecia->tv_nsec >= 1000000000L) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne dane rezerwacji tymczasowej");
+    }
+
+    kod_blokady = pthread_mutex_lock(&muteks_listy_rez);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(muteks_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    for (i = 0; i < MAKS_LICZBA_MIEJSC; i++) {
+        if (aktywne_rezerwacje[i].aktywna
+            && aktywne_rezerwacje[i].id_miejsca == id_miejsca
+            && aktywne_rezerwacje[i].czy_loza == znormalizowana_loza) {
+            wolny_indeks = i;
+            break;
+        }
+        if (!aktywne_rezerwacje[i].aktywna && wolny_indeks < 0) {
+            wolny_indeks = i;
+        }
+    }
+
+    if (wolny_indeks < 0) {
+        wynik = zglos_wyjatek(BLAD_LIMIT_PRZEKROCZONY, "brak wolnego miejsca na liscie aktywnych rezerwacji");
+    } else {
+        aktywne_rezerwacje[wolny_indeks].id_miejsca = id_miejsca;
+        aktywne_rezerwacje[wolny_indeks].czy_loza = znormalizowana_loza;
+        aktywne_rezerwacje[wolny_indeks].pid_klienta = pid_klienta;
+        aktywne_rezerwacje[wolny_indeks].czas_wygasniecia = *czas_wygasniecia;
+        aktywne_rezerwacje[wolny_indeks].aktywna = 1;
+
+        kod_blokady = pthread_cond_signal(&warunek_listy_rez);
+        if (kod_blokady != 0) {
+            errno = kod_blokady;
+            zglos_ostrzezenie_systemowe("pthread_cond_signal(warunek_listy_rez)");
+        }
+    }
+
+    kod_blokady = pthread_mutex_unlock(&muteks_listy_rez);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(muteks_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return wynik;
+}
+
+static int usun_rezerwacje_tymczasowa(int id_miejsca, int czy_loza, pid_t pid_klienta)
+{
+    int i;
+    int kod_blokady;
+    int wynik = BLAD_REZERWACJA_WYGASLA;
+    int znormalizowana_loza = czy_loza ? 1 : 0;
+
+    if (id_miejsca < 0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny id_miejsca przy usuwaniu rezerwacji");
+    }
+
+    kod_blokady = pthread_mutex_lock(&muteks_listy_rez);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(muteks_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    for (i = 0; i < MAKS_LICZBA_MIEJSC; i++) {
+        if (aktywne_rezerwacje[i].aktywna
+            && aktywne_rezerwacje[i].id_miejsca == id_miejsca
+            && aktywne_rezerwacje[i].czy_loza == znormalizowana_loza
+            && (pid_klienta <= 0 || aktywne_rezerwacje[i].pid_klienta == pid_klienta)) {
+            aktywne_rezerwacje[i].id_miejsca = -1;
+            aktywne_rezerwacje[i].czy_loza = 0;
+            aktywne_rezerwacje[i].pid_klienta = 0;
+            aktywne_rezerwacje[i].czas_wygasniecia.tv_sec = 0;
+            aktywne_rezerwacje[i].czas_wygasniecia.tv_nsec = 0;
+            aktywne_rezerwacje[i].aktywna = 0;
+            wynik = BLAD_BRAK;
+
+            kod_blokady = pthread_cond_signal(&warunek_listy_rez);
+            if (kod_blokady != 0) {
+                errno = kod_blokady;
+                zglos_ostrzezenie_systemowe("pthread_cond_signal(warunek_listy_rez)");
+            }
+            break;
+        }
+    }
+
+    kod_blokady = pthread_mutex_unlock(&muteks_listy_rez);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(muteks_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return wynik;
+}
+
+static int pobierz_najblizszy_timeout(struct timespec *najblizszy_wyj, int *id_miejsca_wyj, int *czy_loza_wyj, pid_t *pid_wyj)
+{
+    int i;
+    int indeks_min = -1;
+    int kod_blokady;
+
+    if (najblizszy_wyj == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "wskaznik najblizszy_wyj jest NULL");
+    }
+
+    kod_blokady = pthread_mutex_lock(&muteks_listy_rez);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(muteks_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    for (i = 0; i < MAKS_LICZBA_MIEJSC; i++) {
+        if (!aktywne_rezerwacje[i].aktywna) {
+            continue;
+        }
+        if (indeks_min < 0
+            || porownaj_timespec(&aktywne_rezerwacje[i].czas_wygasniecia, &aktywne_rezerwacje[indeks_min].czas_wygasniecia) < 0) {
+            indeks_min = i;
+        }
+    }
+
+    if (indeks_min >= 0) {
+        *najblizszy_wyj = aktywne_rezerwacje[indeks_min].czas_wygasniecia;
+        if (id_miejsca_wyj != NULL) {
+            *id_miejsca_wyj = aktywne_rezerwacje[indeks_min].id_miejsca;
+        }
+        if (czy_loza_wyj != NULL) {
+            *czy_loza_wyj = aktywne_rezerwacje[indeks_min].czy_loza;
+        }
+        if (pid_wyj != NULL) {
+            *pid_wyj = aktywne_rezerwacje[indeks_min].pid_klienta;
+        }
+    }
+
+    kod_blokady = pthread_mutex_unlock(&muteks_listy_rez);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(muteks_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return (indeks_min >= 0) ? BLAD_BRAK : BLAD_REZERWACJA_WYGASLA;
 }
 
 static int zarezerwuj_tymczasowo_fotel(PamiecDzielona *pam, int id_miejsca, pid_t pid_klienta, double *cena_wyj)
@@ -263,8 +465,21 @@ static void obsluz_zlecenie(PamiecDzielona *pam, int msqid, const KomunikatIPC *
         if (komunikat->id_miejsca >= 0) {
             status = zarezerwuj_tymczasowo_fotel(pam, komunikat->id_miejsca, komunikat->nadawca_pid, &cena);
             if (status == BLAD_BRAK) {
-                zapisz_log("REZERWACJA", "tymczasowo zarezerwowano fotel id=%d dla PID %ld (cena=%.2f)",
-                    komunikat->id_miejsca, (long)komunikat->nadawca_pid, cena);
+                struct timespec termin;
+                struct timespec najblizszy;
+                int id_najblizszy = -1;
+                int loza_najblizszy = 0;
+
+                if (oblicz_czas_wygasniecia(pam->konfiguracja.timeout_rezerwacji_s, &termin) == BLAD_BRAK) {
+                    dodaj_rezerwacje_tymczasowa(komunikat->id_miejsca, 0, komunikat->nadawca_pid, &termin);
+                }
+                if (pobierz_najblizszy_timeout(&najblizszy, &id_najblizszy, &loza_najblizszy, NULL) == BLAD_BRAK) {
+                    zapisz_log("REZERWACJA", "tymczasowo zarezerwowano fotel id=%d dla PID %ld (cena=%.2f, najblizszy_timeout=%s:%d)",
+                        komunikat->id_miejsca, (long)komunikat->nadawca_pid, cena, loza_najblizszy ? "loza" : "fotel", id_najblizszy);
+                } else {
+                    zapisz_log("REZERWACJA", "tymczasowo zarezerwowano fotel id=%d dla PID %ld (cena=%.2f)",
+                        komunikat->id_miejsca, (long)komunikat->nadawca_pid, cena);
+                }
                 wyslij_odpowiedz(msqid, komunikat, status, cena, "fotel zarezerwowany");
             } else {
                 zapisz_log("REZERWACJA", "odmowa rezerwacji fotela id=%d dla PID %ld (kod=%d)",
@@ -274,6 +489,11 @@ static void obsluz_zlecenie(PamiecDzielona *pam, int msqid, const KomunikatIPC *
         } else if (komunikat->id_lozy >= 0) {
             status = zarezerwuj_tymczasowo_loze(pam, komunikat->id_lozy, komunikat->nadawca_pid, &cena);
             if (status == BLAD_BRAK) {
+                struct timespec termin;
+
+                if (oblicz_czas_wygasniecia(pam->konfiguracja.timeout_rezerwacji_s, &termin) == BLAD_BRAK) {
+                    dodaj_rezerwacje_tymczasowa(komunikat->id_lozy, 1, komunikat->nadawca_pid, &termin);
+                }
                 zapisz_log("REZERWACJA", "tymczasowo zarezerwowano loze id=%d dla PID %ld (cena=%.2f)",
                     komunikat->id_lozy, (long)komunikat->nadawca_pid, cena);
                 wyslij_odpowiedz(msqid, komunikat, status, cena, "loza zarezerwowana");
@@ -289,6 +509,7 @@ static void obsluz_zlecenie(PamiecDzielona *pam, int msqid, const KomunikatIPC *
     case ZLECENIE_OPLATA:
         status = oplac_rezerwacje(pam, komunikat->id_miejsca, komunikat->nadawca_pid, &cena);
         if (status == BLAD_BRAK) {
+            usun_rezerwacje_tymczasowa(komunikat->id_miejsca, 0, komunikat->nadawca_pid);
             zapisz_log("REZERWACJA", "oplacono rezerwacje fotela id=%d przez PID %ld (cena=%.2f)",
                 komunikat->id_miejsca, (long)komunikat->nadawca_pid, cena);
             wyslij_odpowiedz(msqid, komunikat, status, cena, "rezerwacja oplacona");
