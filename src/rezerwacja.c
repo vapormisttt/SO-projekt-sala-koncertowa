@@ -7,12 +7,16 @@
 #include "struktury_ipc.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,10 +35,148 @@ typedef struct {
 
 static volatile sig_atomic_t zakoncz_prace = 0;
 static int zakoncz_watek_czyszczacy = 0;
+static int tryb_epoll_timerfd = 0;
+static int fd_sygnal_epoll[2] = {-1, -1};
 static WpisRezerwacji aktywne_rezerwacje[MAKS_LICZBA_MIEJSC];
 static pthread_mutex_t muteks_listy_rez = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t warunek_listy_rez;
 static int warunek_zainicjalizowany = 0;
+
+static int ustaw_nieblokujacy(int fd)
+{
+    int flagi = fcntl(fd, F_GETFL, 0);
+
+    if (flagi == -1) {
+        zglos_blad_systemowy("fcntl(F_GETFL)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    if (fcntl(fd, F_SETFL, flagi | O_NONBLOCK) == -1) {
+        zglos_blad_systemowy("fcntl(F_SETFL, O_NONBLOCK)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static int inicjalizuj_kanal_epoll(void)
+{
+    if (pipe(fd_sygnal_epoll) == -1) {
+        zglos_blad_systemowy("pipe(epoll_sygnal)");
+        fd_sygnal_epoll[0] = -1;
+        fd_sygnal_epoll[1] = -1;
+        return BLAD_IPC;
+    }
+
+    if (ustaw_nieblokujacy(fd_sygnal_epoll[0]) != BLAD_BRAK
+        || ustaw_nieblokujacy(fd_sygnal_epoll[1]) != BLAD_BRAK) {
+        if (close(fd_sygnal_epoll[0]) == -1) {
+            zglos_ostrzezenie_systemowe("close(epoll_sygnal[0])");
+        }
+        if (close(fd_sygnal_epoll[1]) == -1) {
+            zglos_ostrzezenie_systemowe("close(epoll_sygnal[1])");
+        }
+        fd_sygnal_epoll[0] = -1;
+        fd_sygnal_epoll[1] = -1;
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static int zamknij_kanal_epoll(void)
+{
+    int wynik = BLAD_BRAK;
+
+    if (fd_sygnal_epoll[0] >= 0) {
+        if (close(fd_sygnal_epoll[0]) == -1) {
+            zglos_blad_systemowy("close(epoll_sygnal[0])");
+            wynik = BLAD_IO;
+        }
+        fd_sygnal_epoll[0] = -1;
+    }
+
+    if (fd_sygnal_epoll[1] >= 0) {
+        if (close(fd_sygnal_epoll[1]) == -1) {
+            zglos_blad_systemowy("close(epoll_sygnal[1])");
+            wynik = BLAD_IO;
+        }
+        fd_sygnal_epoll[1] = -1;
+    }
+
+    return wynik;
+}
+
+static void obudz_monitor_epoll(void)
+{
+    char bajt = 1;
+
+    if (fd_sygnal_epoll[1] < 0) {
+        return;
+    }
+
+    for (;;) {
+        ssize_t zapisano = write(fd_sygnal_epoll[1], &bajt, sizeof(bajt));
+        if (zapisano >= 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN) {
+            break;
+        }
+        zglos_ostrzezenie_systemowe("write(epoll_sygnal)");
+        break;
+    }
+}
+
+static void oproznij_kanal_epoll(int fd)
+{
+    char bufor[64];
+
+    for (;;) {
+        ssize_t odczytano = read(fd, bufor, sizeof(bufor));
+        if (odczytano > 0) {
+            continue;
+        }
+        if (odczytano == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN) {
+            break;
+        }
+        zglos_ostrzezenie_systemowe("read(epoll_sygnal)");
+        break;
+    }
+}
+
+static int powiadom_monitor_bez_blokady(int czy_wszystkie)
+{
+    int kod_blokady;
+
+    if (tryb_epoll_timerfd) {
+        obudz_monitor_epoll();
+        return BLAD_BRAK;
+    }
+
+    if (czy_wszystkie) {
+        kod_blokady = pthread_cond_broadcast(&warunek_listy_rez);
+    } else {
+        kod_blokady = pthread_cond_signal(&warunek_listy_rez);
+    }
+
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_ostrzezenie_systemowe(czy_wszystkie ? "pthread_cond_broadcast(warunek_listy_rez)" : "pthread_cond_signal(warunek_listy_rez)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
 
 static int inicjalizuj_warunek_rezerwacji(void)
 {
@@ -239,11 +381,7 @@ static int dodaj_rezerwacje_tymczasowa(int id_miejsca, int czy_loza, pid_t pid_k
         aktywne_rezerwacje[wolny_indeks].aktywna = 1;
 
         if (czy_sygnalizowac) {
-            kod_blokady = pthread_cond_signal(&warunek_listy_rez);
-            if (kod_blokady != 0) {
-                errno = kod_blokady;
-                zglos_ostrzezenie_systemowe("pthread_cond_signal(warunek_listy_rez)");
-            }
+            powiadom_monitor_bez_blokady(0);
         }
     }
 
@@ -288,11 +426,7 @@ static int usun_rezerwacje_tymczasowa(int id_miejsca, int czy_loza, pid_t pid_kl
             aktywne_rezerwacje[i].aktywna = 0;
             wynik = BLAD_BRAK;
 
-            kod_blokady = pthread_cond_signal(&warunek_listy_rez);
-            if (kod_blokady != 0) {
-                errno = kod_blokady;
-                zglos_ostrzezenie_systemowe("pthread_cond_signal(warunek_listy_rez)");
-            }
+            powiadom_monitor_bez_blokady(0);
             break;
         }
     }
@@ -830,6 +964,194 @@ koniec_watku:
     return NULL;
 }
 
+static int ustaw_timerfd_na_najblizszy_bez_blokady(int fd_timer)
+{
+    struct itimerspec ustawienie;
+    int indeks = znajdz_najblizszy_indeks_bez_blokady();
+
+    memset(&ustawienie, 0, sizeof(ustawienie));
+    if (indeks >= 0) {
+        ustawienie.it_value = aktywne_rezerwacje[indeks].czas_wygasniecia;
+    }
+
+    if (timerfd_settime(fd_timer, TFD_TIMER_ABSTIME, &ustawienie, NULL) == -1) {
+        zglos_blad_systemowy("timerfd_settime");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static void oproznij_timerfd(int fd_timer)
+{
+    uint64_t wygasniec = 0;
+
+    for (;;) {
+        ssize_t odczytano = read(fd_timer, &wygasniec, sizeof(wygasniec));
+        if (odczytano >= 0) {
+            continue;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN) {
+            break;
+        }
+        zglos_ostrzezenie_systemowe("read(timerfd)");
+        break;
+    }
+}
+
+static void *uruchom_monitor_timerfd_epoll(void *arg)
+{
+    KontekstCzyszczenia *kontekst = (KontekstCzyszczenia *)arg;
+    struct epoll_event rej_timer;
+    struct epoll_event rej_sygnal;
+    struct epoll_event zdarzenia[2];
+    int fd_timer = -1;
+    int fd_epoll = -1;
+    int kod_blokady;
+
+    if (kontekst == NULL || kontekst->pam == NULL) {
+        zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny kontekst monitora epoll/timerfd");
+        return NULL;
+    }
+
+    fd_timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (fd_timer == -1) {
+        zglos_blad_systemowy("timerfd_create(CLOCK_MONOTONIC)");
+        goto koniec_monitora;
+    }
+
+    fd_epoll = epoll_create1(EPOLL_CLOEXEC);
+    if (fd_epoll == -1) {
+        zglos_blad_systemowy("epoll_create1");
+        goto koniec_monitora;
+    }
+
+    memset(&rej_timer, 0, sizeof(rej_timer));
+    rej_timer.events = EPOLLIN;
+    rej_timer.data.fd = fd_timer;
+    if (epoll_ctl(fd_epoll, EPOLL_CTL_ADD, fd_timer, &rej_timer) == -1) {
+        zglos_blad_systemowy("epoll_ctl(ADD, fd_timer)");
+        goto koniec_monitora;
+    }
+
+    memset(&rej_sygnal, 0, sizeof(rej_sygnal));
+    rej_sygnal.events = EPOLLIN;
+    rej_sygnal.data.fd = fd_sygnal_epoll[0];
+    if (epoll_ctl(fd_epoll, EPOLL_CTL_ADD, fd_sygnal_epoll[0], &rej_sygnal) == -1) {
+        zglos_blad_systemowy("epoll_ctl(ADD, fd_sygnal)");
+        goto koniec_monitora;
+    }
+
+    for (;;) {
+        int liczba_zdarzen;
+        int i;
+
+        kod_blokady = pthread_mutex_lock(&muteks_listy_rez);
+        if (kod_blokady != 0) {
+            errno = kod_blokady;
+            zglos_blad_systemowy("pthread_mutex_lock(muteks_listy_rez)");
+            break;
+        }
+
+        while (!zakoncz_watek_czyszczacy) {
+            int indeks = znajdz_najblizszy_indeks_bez_blokady();
+            struct timespec teraz;
+            WpisRezerwacji wygasla;
+
+            if (indeks < 0) {
+                break;
+            }
+            if (clock_gettime(CLOCK_MONOTONIC, &teraz) == -1) {
+                zglos_blad_systemowy("clock_gettime(CLOCK_MONOTONIC)");
+                pthread_mutex_unlock(&muteks_listy_rez);
+                goto koniec_monitora;
+            }
+            if (porownaj_timespec(&teraz, &aktywne_rezerwacje[indeks].czas_wygasniecia) < 0) {
+                break;
+            }
+
+            wygasla = aktywne_rezerwacje[indeks];
+            aktywne_rezerwacje[indeks].id_miejsca = -1;
+            aktywne_rezerwacje[indeks].czy_loza = 0;
+            aktywne_rezerwacje[indeks].pid_klienta = 0;
+            aktywne_rezerwacje[indeks].czas_wygasniecia.tv_sec = 0;
+            aktywne_rezerwacje[indeks].czas_wygasniecia.tv_nsec = 0;
+            aktywne_rezerwacje[indeks].aktywna = 0;
+
+            kod_blokady = pthread_mutex_unlock(&muteks_listy_rez);
+            if (kod_blokady != 0) {
+                errno = kod_blokady;
+                zglos_blad_systemowy("pthread_mutex_unlock(muteks_listy_rez)");
+                goto koniec_monitora;
+            }
+
+            zwolnij_wygasla_rezerwacje(kontekst->pam, kontekst->msqid, &wygasla);
+
+            kod_blokady = pthread_mutex_lock(&muteks_listy_rez);
+            if (kod_blokady != 0) {
+                errno = kod_blokady;
+                zglos_blad_systemowy("pthread_mutex_lock(muteks_listy_rez)");
+                goto koniec_monitora;
+            }
+        }
+
+        if (zakoncz_watek_czyszczacy) {
+            kod_blokady = pthread_mutex_unlock(&muteks_listy_rez);
+            if (kod_blokady != 0) {
+                errno = kod_blokady;
+                zglos_blad_systemowy("pthread_mutex_unlock(muteks_listy_rez)");
+            }
+            break;
+        }
+
+        if (ustaw_timerfd_na_najblizszy_bez_blokady(fd_timer) != BLAD_BRAK) {
+            pthread_mutex_unlock(&muteks_listy_rez);
+            break;
+        }
+
+        kod_blokady = pthread_mutex_unlock(&muteks_listy_rez);
+        if (kod_blokady != 0) {
+            errno = kod_blokady;
+            zglos_blad_systemowy("pthread_mutex_unlock(muteks_listy_rez)");
+            break;
+        }
+
+        liczba_zdarzen = epoll_wait(fd_epoll, zdarzenia, 2, -1);
+        if (liczba_zdarzen == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            zglos_blad_systemowy("epoll_wait");
+            break;
+        }
+
+        for (i = 0; i < liczba_zdarzen; i++) {
+            if (zdarzenia[i].data.fd == fd_timer) {
+                oproznij_timerfd(fd_timer);
+            } else if (zdarzenia[i].data.fd == fd_sygnal_epoll[0]) {
+                oproznij_kanal_epoll(fd_sygnal_epoll[0]);
+            }
+        }
+    }
+
+koniec_monitora:
+    if (fd_epoll >= 0) {
+        if (close(fd_epoll) == -1) {
+            zglos_ostrzezenie_systemowe("close(fd_epoll)");
+        }
+    }
+    if (fd_timer >= 0) {
+        if (close(fd_timer) == -1) {
+            zglos_ostrzezenie_systemowe("close(fd_timer)");
+        }
+    }
+
+    return NULL;
+}
+
 static int zatrzymaj_watek_czyszczacy(pthread_t watek)
 {
     int wynik = BLAD_BRAK;
@@ -842,10 +1164,7 @@ static int zatrzymaj_watek_czyszczacy(pthread_t watek)
     }
 
     zakoncz_watek_czyszczacy = 1;
-    kod_blokady = pthread_cond_broadcast(&warunek_listy_rez);
-    if (kod_blokady != 0) {
-        errno = kod_blokady;
-        zglos_blad_systemowy("pthread_cond_broadcast(warunek_listy_rez)");
+    if (powiadom_monitor_bez_blokady(1) != BLAD_BRAK) {
         wynik = BLAD_SYSTEMOWY;
     }
 
@@ -886,8 +1205,8 @@ int main(int argc, char *argv[])
         return KOD_WYJSCIA_BLAD_SYGNALU;
     }
 
-    if (argc < 5 || argc > 6) {
-        zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "uzycie: rezerwacja <shmid> <msqid> <semid> <fd_gotowosci> [sciezka_logu]");
+    if (argc < 5 || argc > 7) {
+        zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "uzycie: rezerwacja <shmid> <msqid> <semid> <fd_gotowosci> [sciezka_logu] [--epoll-timerfd]");
         return KOD_WYJSCIA_BLAD_ARGUMENTOW;
     }
 
@@ -898,18 +1217,40 @@ int main(int argc, char *argv[])
         return KOD_WYJSCIA_BLAD_ARGUMENTOW;
     }
 
+    if (argc >= 6) {
+        if (strcmp(argv[5], "--epoll-timerfd") == 0) {
+            tryb_epoll_timerfd = 1;
+            if (argc == 7) {
+                zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "nieoczekiwany argument po --epoll-timerfd");
+                return KOD_WYJSCIA_BLAD_ARGUMENTOW;
+            }
+        } else {
+            if (argv[5][0] != '\0') {
+                sciezka_logu = argv[5];
+            }
+            if (argc == 7) {
+                if (strcmp(argv[6], "--epoll-timerfd") == 0) {
+                    tryb_epoll_timerfd = 1;
+                } else {
+                    zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "nieznana flaga trybu procesu rezerwacja");
+                    return KOD_WYJSCIA_BLAD_ARGUMENTOW;
+                }
+            }
+        }
+    }
+
     pam = (PamiecDzielona *)dolacz_pamiec_dzielona(shmid, 0);
     if (pam == NULL) {
         kod_wyjscia = KOD_WYJSCIA_BLAD_IPC;
         goto sprzatanie;
     }
 
-    if (argc == 6 && argv[5][0] != '\0') {
-        sciezka_logu = argv[5];
-    } else if (pam->konfiguracja.sciezka_logu[0] != '\0') {
-        sciezka_logu = pam->konfiguracja.sciezka_logu;
-    } else {
-        sciezka_logu = DOMYSLNA_SCIEZKA_LOGU;
+    if (sciezka_logu == NULL) {
+        if (pam->konfiguracja.sciezka_logu[0] != '\0') {
+            sciezka_logu = pam->konfiguracja.sciezka_logu;
+        } else {
+            sciezka_logu = DOMYSLNA_SCIEZKA_LOGU;
+        }
     }
 
     if (otworz_plik_logow(sciezka_logu) != BLAD_BRAK) {
@@ -918,16 +1259,24 @@ int main(int argc, char *argv[])
     }
     log_otwarty = 1;
 
-    zapisz_log("REZERWACJA", "proces uruchomiony (shmid=%d, msqid=%d, semid=%d)", shmid, msqid, semid);
-
-    if (inicjalizuj_warunek_rezerwacji() != BLAD_BRAK) {
-        kod_wyjscia = KOD_WYJSCIA_BLAD_WATKU;
-        goto sprzatanie;
-    }
+    zapisz_log("REZERWACJA", "proces uruchomiony (shmid=%d, msqid=%d, semid=%d, tryb=%s)",
+        shmid, msqid, semid, tryb_epoll_timerfd ? "epoll_timerfd" : "cond_timedwait");
 
     kontekst.pam = pam;
     kontekst.msqid = msqid;
-    kod_watku = pthread_create(&watek_czyszczacy, NULL, watek_czyszczacy_rezerwacje, &kontekst);
+    if (tryb_epoll_timerfd) {
+        if (inicjalizuj_kanal_epoll() != BLAD_BRAK) {
+            kod_wyjscia = KOD_WYJSCIA_BLAD_IPC;
+            goto sprzatanie;
+        }
+        kod_watku = pthread_create(&watek_czyszczacy, NULL, uruchom_monitor_timerfd_epoll, &kontekst);
+    } else {
+        if (inicjalizuj_warunek_rezerwacji() != BLAD_BRAK) {
+            kod_wyjscia = KOD_WYJSCIA_BLAD_WATKU;
+            goto sprzatanie;
+        }
+        kod_watku = pthread_create(&watek_czyszczacy, NULL, watek_czyszczacy_rezerwacje, &kontekst);
+    }
     if (kod_watku != 0) {
         errno = kod_watku;
         zglos_blad_systemowy("pthread_create(watek_czyszczacy)");
@@ -984,6 +1333,9 @@ sprzatanie:
         if (zatrzymaj_watek_czyszczacy(watek_czyszczacy) != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
             kod_wyjscia = KOD_WYJSCIA_BLAD_WATKU;
         }
+    }
+    if (zamknij_kanal_epoll() != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
+        kod_wyjscia = KOD_WYJSCIA_BLAD_IO;
     }
     if (zniszcz_warunek_rezerwacji() != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
         kod_wyjscia = KOD_WYJSCIA_BLAD_WATKU;
