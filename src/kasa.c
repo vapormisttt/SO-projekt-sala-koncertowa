@@ -17,7 +17,6 @@
 #include <unistd.h>
 
 #define INDEKS_SEM_LOGU 0
-#define SEKUND_24_GODZIN (24.0 * 3600.0)
 
 static volatile sig_atomic_t zakoncz_prace = 0;
 
@@ -354,7 +353,7 @@ static int obsluz_zwrot_do_kasy(PamiecDzielona *pam, const KomunikatIPC *zleceni
         return BLAD_SYSTEMOWY;
     }
 
-    if (czas_do_koncertu < SEKUND_24_GODZIN) {
+    if (czas_do_koncertu < PROG_ZWROTU_KASA_GODZINY * SEKUND_W_GODZINIE) {
         return BLAD_KASA_ZAMKNIETA;
     }
 
@@ -372,7 +371,7 @@ static int obsluz_zwrot_do_kasy(PamiecDzielona *pam, const KomunikatIPC *zleceni
     }
 
     cena_nominalna = pam->miejsca[id_miejsca].cena_nominalna;
-    prowizja = cena_nominalna * ((double)PROWIZJA_ZWROTU_KASA_PROCENT / 100.0);
+    prowizja = cena_nominalna * PROWIZJA_ZWROTU_KASA;
     kwota_zwrotu = cena_nominalna - prowizja;
 
     pam->miejsca[id_miejsca].status = WOLNE;
