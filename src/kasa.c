@@ -2,11 +2,13 @@
 #include "ipc_pomocnicze.h"
 #include "komunikaty.h"
 #include "logowanie.h"
+#include "sala.h"
 #include "stale.h"
 #include "struktury_ipc.h"
 
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -91,6 +93,242 @@ static void zaloguj_kasa(int semid, const char *format, ...)
 
     if (zablokowany) {
         operuj_semaforem(semid, INDEKS_SEM_LOGU, 1, 0);
+    }
+}
+
+static int aktualizuj_statystyki_sprzedazy(PamiecDzielona *pam, int liczba_biletow, double kwota)
+{
+    int kod_blokady = pthread_mutex_lock(&pam->statystyki.blokada);
+
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    pam->statystyki.sprzedane += liczba_biletow;
+    pam->statystyki.przychod_kasa += kwota;
+
+    kod_blokady = pthread_mutex_unlock(&pam->statystyki.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static void wyslij_odpowiedz_kasa(int msqid, int semid, const KomunikatIPC *zlecenie, int status, int id_miejsca, int id_lozy, double cena, const char *opis)
+{
+    KomunikatIPC odp;
+
+    if (zlecenie->nadawca_pid <= 0) {
+        return;
+    }
+
+    memset(&odp, 0, sizeof(odp));
+    odp.typ = (long)zlecenie->nadawca_pid;
+    odp.nadawca_pid = getpid();
+    odp.typ_zlecenia = ZLECENIE_ODPOWIEDZ;
+    odp.id_miejsca = id_miejsca;
+    odp.id_lozy = id_lozy;
+    odp.cena = cena;
+    odp.status_odpowiedzi = status;
+    if (opis != NULL) {
+        snprintf(odp.opis, sizeof(odp.opis), "%s", opis);
+    }
+
+    if (wyslij_komunikat(msqid, &odp, IPC_NOWAIT) != BLAD_BRAK) {
+        zaloguj_kasa(semid, "nie udalo sie wyslac odpowiedzi do PID %ld (status=%d)",
+            (long)zlecenie->nadawca_pid, status);
+    }
+}
+
+static int sprzedaj_bilet_w_kasie(PamiecDzielona *pam, const KomunikatIPC *zlecenie, int *id_miejsca_wyj, int *id_lozy_wyj, double *cena_wyj)
+{
+    int blad;
+    double cena = 0.0;
+
+    if (pam == NULL || zlecenie == NULL || zlecenie->nadawca_pid <= 0
+        || id_miejsca_wyj == NULL || id_lozy_wyj == NULL || cena_wyj == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne argumenty sprzedaj_bilet_w_kasie");
+    }
+
+    *id_miejsca_wyj = -1;
+    *id_lozy_wyj = -1;
+    *cena_wyj = 0.0;
+
+    if (zlecenie->id_miejsca < 0 && zlecenie->id_lozy >= 0) {
+        int id_lozy = zlecenie->id_lozy;
+        int pierwszy;
+        int liczba;
+        int zablokowane = 0;
+        int i;
+        int wynik = BLAD_BRAK;
+
+        blad = sprobuj_zablokowac_loze(pam, id_lozy);
+        if (blad != BLAD_BRAK) {
+            return blad;
+        }
+
+        pierwszy = pam->loze[id_lozy].id_pierwszego_miejsca;
+        liczba = pam->loze[id_lozy].liczba_miejsc;
+        if (pierwszy < 0 || liczba <= 0 || pierwszy > pam->liczba_miejsc || liczba > pam->liczba_miejsc - pierwszy) {
+            wynik = zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawny zakres miejsc w lozy");
+            goto odblokuj_loze_koniec;
+        }
+
+        for (i = 0; i < liczba; i++) {
+            blad = sprobuj_zablokowac_fotel(pam, pierwszy + i);
+            if (blad != BLAD_BRAK) {
+                wynik = blad;
+                goto odblokuj_loze_koniec;
+            }
+            zablokowane++;
+        }
+
+        for (i = 0; i < liczba; i++) {
+            if (pam->miejsca[pierwszy + i].status != WOLNE) {
+                wynik = BLAD_MIEJSCE_NIEDOSTEPNE;
+                goto odblokuj_loze_koniec;
+            }
+        }
+
+        for (i = 0; i < liczba; i++) {
+            pam->miejsca[pierwszy + i].status = SPRZEDANE;
+            pam->miejsca[pierwszy + i].wlasciciel_pid = zlecenie->nadawca_pid;
+            cena += pam->miejsca[pierwszy + i].cena_nominalna;
+        }
+
+odblokuj_loze_koniec:
+        for (i = zablokowane - 1; i >= 0; i--) {
+            if (odblokuj_fotel(pam, pierwszy + i) != BLAD_BRAK && wynik == BLAD_BRAK) {
+                wynik = BLAD_SYSTEMOWY;
+            }
+        }
+        if (odblokuj_loze(pam, id_lozy) != BLAD_BRAK && wynik == BLAD_BRAK) {
+            wynik = BLAD_SYSTEMOWY;
+        }
+        if (wynik != BLAD_BRAK) {
+            return wynik;
+        }
+
+        blad = aktualizuj_statystyki_sprzedazy(pam, liczba, cena);
+        if (blad != BLAD_BRAK) {
+            return blad;
+        }
+
+        *id_lozy_wyj = id_lozy;
+        *cena_wyj = cena;
+        return BLAD_BRAK;
+    }
+
+    if (zlecenie->id_miejsca >= 0) {
+        int id_miejsca = zlecenie->id_miejsca;
+
+        blad = sprobuj_zablokowac_fotel(pam, id_miejsca);
+        if (blad != BLAD_BRAK) {
+            return blad;
+        }
+
+        if (pam->miejsca[id_miejsca].status != WOLNE) {
+            if (odblokuj_fotel(pam, id_miejsca) != BLAD_BRAK) {
+                return BLAD_SYSTEMOWY;
+            }
+            return BLAD_MIEJSCE_NIEDOSTEPNE;
+        }
+
+        pam->miejsca[id_miejsca].status = SPRZEDANE;
+        pam->miejsca[id_miejsca].wlasciciel_pid = zlecenie->nadawca_pid;
+        cena = pam->miejsca[id_miejsca].cena_nominalna;
+
+        blad = odblokuj_fotel(pam, id_miejsca);
+        if (blad != BLAD_BRAK) {
+            return blad;
+        }
+
+        blad = aktualizuj_statystyki_sprzedazy(pam, 1, cena);
+        if (blad != BLAD_BRAK) {
+            return blad;
+        }
+
+        *id_miejsca_wyj = id_miejsca;
+        *cena_wyj = cena;
+        return BLAD_BRAK;
+    }
+
+    for (int i = 0; i < pam->liczba_miejsc; i++) {
+        blad = sprobuj_zablokowac_fotel(pam, i);
+        if (blad == BLAD_MIEJSCE_NIEDOSTEPNE) {
+            continue;
+        }
+        if (blad != BLAD_BRAK) {
+            return blad;
+        }
+
+        if (pam->miejsca[i].status == WOLNE) {
+            int wybrane_id = pam->miejsca[i].id;
+
+            pam->miejsca[i].status = SPRZEDANE;
+            pam->miejsca[i].wlasciciel_pid = zlecenie->nadawca_pid;
+            cena = pam->miejsca[i].cena_nominalna;
+
+            blad = odblokuj_fotel(pam, i);
+            if (blad != BLAD_BRAK) {
+                return blad;
+            }
+
+            blad = aktualizuj_statystyki_sprzedazy(pam, 1, cena);
+            if (blad != BLAD_BRAK) {
+                return blad;
+            }
+
+            *id_miejsca_wyj = wybrane_id;
+            *cena_wyj = cena;
+            return BLAD_BRAK;
+        }
+
+        if (odblokuj_fotel(pam, i) != BLAD_BRAK) {
+            return BLAD_SYSTEMOWY;
+        }
+    }
+
+    return BLAD_BRAK_BILETOW;
+}
+
+static void obsluz_zlecenie_kasa(PamiecDzielona *pam, int msqid, int semid, const KomunikatIPC *komunikat)
+{
+    int id_miejsca = -1;
+    int id_lozy = -1;
+    double cena = 0.0;
+    int status;
+
+    switch (komunikat->typ_zlecenia) {
+    case ZLECENIE_ZAKUP_KASA:
+        status = sprzedaj_bilet_w_kasie(pam, komunikat, &id_miejsca, &id_lozy, &cena);
+        if (status == BLAD_BRAK) {
+            if (id_lozy >= 0) {
+                zaloguj_kasa(semid, "sprzedano loze id=%d klientowi PID %ld (cena=%.2f)",
+                    id_lozy, (long)komunikat->nadawca_pid, cena);
+            } else {
+                zaloguj_kasa(semid, "sprzedano fotel id=%d klientowi PID %ld (cena=%.2f)",
+                    id_miejsca, (long)komunikat->nadawca_pid, cena);
+            }
+            wyslij_odpowiedz_kasa(msqid, semid, komunikat, status, id_miejsca, id_lozy, cena, "SPRZEDANO");
+        } else if (status == BLAD_BRAK_BILETOW) {
+            zaloguj_kasa(semid, "brak wolnych miejsc dla klienta PID %ld", (long)komunikat->nadawca_pid);
+            wyslij_odpowiedz_kasa(msqid, semid, komunikat, status, -1, -1, 0.0, "BRAK_MIEJSC");
+        } else {
+            zaloguj_kasa(semid, "odmowa sprzedazy dla klienta PID %ld (kod=%d)", (long)komunikat->nadawca_pid, status);
+            wyslij_odpowiedz_kasa(msqid, semid, komunikat, status, komunikat->id_miejsca, komunikat->id_lozy, 0.0, "MIEJSCE_NIEDOSTEPNE");
+        }
+        break;
+    default:
+        zaloguj_kasa(semid, "nieobslugiwane zlecenie typ=%d od PID %ld",
+            (int)komunikat->typ_zlecenia, (long)komunikat->nadawca_pid);
+        wyslij_odpowiedz_kasa(msqid, semid, komunikat, BLAD_NIEPRAWIDLOWY_ARGUMENT, komunikat->id_miejsca, komunikat->id_lozy, 0.0, "NIEOBSLUGIWANE_ZLECENIE");
+        break;
     }
 }
 
@@ -184,8 +422,7 @@ int main(int argc, char *argv[])
             break;
         }
 
-        zaloguj_kasa(semid, "odebrano zlecenie typ=%d od PID %ld (id_miejsca=%d)",
-            (int)komunikat.typ_zlecenia, (long)komunikat.nadawca_pid, komunikat.id_miejsca);
+        obsluz_zlecenie_kasa(pam, msqid, semid, &komunikat);
     }
 
 sprzatanie:
