@@ -15,7 +15,7 @@ NAGLOWKI := $(wildcard $(KAT_INCLUDE)/*.h)
 OBIEKTY_WSPOLNE := $(ZRODLA_WSPOLNE:.c=.o)
 OBIEKTY := $(OBIEKTY_WSPOLNE) $(ZRODLA:.c=.o)
 
-PROGRAMY := $(KAT_BIN)/rezerwacja
+PROGRAMY := $(KAT_BIN)/rezerwacja $(KAT_BIN)/kasa
 
 .PHONY: all clean test-kompilacji test-ipc
 
@@ -27,6 +27,9 @@ all: $(KAT_BIN) $(KAT_LOGI) $(OBIEKTY) $(PROGRAMY)
 test-kompilacji: $(OBIEKTY_WSPOLNE)
 
 $(KAT_BIN)/rezerwacja: $(KAT_SRC)/rezerwacja.o $(OBIEKTY_WSPOLNE) | $(KAT_BIN)
+	$(CC) $(CFLAGS) $< $(OBIEKTY_WSPOLNE) -o $@ $(LDFLAGS)
+
+$(KAT_BIN)/kasa: $(KAT_SRC)/kasa.o $(OBIEKTY_WSPOLNE) | $(KAT_BIN)
 	$(CC) $(CFLAGS) $< $(OBIEKTY_WSPOLNE) -o $@ $(LDFLAGS)
 
 $(KAT_BIN)/test_ipc: $(KAT_TESTS)/test_ipc.c $(OBIEKTY_WSPOLNE) $(NAGLOWKI) | $(KAT_BIN)
