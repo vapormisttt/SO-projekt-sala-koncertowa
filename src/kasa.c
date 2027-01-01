@@ -19,11 +19,18 @@
 #define INDEKS_SEM_LOGU 0
 
 static volatile sig_atomic_t zakoncz_prace = 0;
+static volatile sig_atomic_t sprzedaz_zatrzymana = 0;
 
 static void obsluz_sygnal_zakonczenia(int sygnal)
 {
     (void)sygnal;
     zakoncz_prace = 1;
+}
+
+static void obsluz_sygnal_stop_sprzedazy(int sig)
+{
+    (void)sig;
+    sprzedaz_zatrzymana = 1;
 }
 
 static int skonfiguruj_sygnaly_kasy(void)
@@ -45,6 +52,19 @@ static int skonfiguruj_sygnaly_kasy(void)
 
     if (sigaction(SIGINT, &akcja, NULL) == -1) {
         zglos_blad_systemowy("sigaction(SIGINT)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    memset(&akcja, 0, sizeof(akcja));
+    akcja.sa_handler = obsluz_sygnal_stop_sprzedazy;
+    if (sigemptyset(&akcja.sa_mask) == -1) {
+        zglos_blad_systemowy("sigemptyset(SIGUSR1)");
+        return BLAD_SYSTEMOWY;
+    }
+    akcja.sa_flags = 0;
+
+    if (sigaction(SIGUSR1, &akcja, NULL) == -1) {
+        zglos_blad_systemowy("sigaction(SIGUSR1)");
         return BLAD_SYSTEMOWY;
     }
 
@@ -392,16 +412,73 @@ static int obsluz_zwrot_do_kasy(PamiecDzielona *pam, const KomunikatIPC *zleceni
     return BLAD_BRAK;
 }
 
+static int odczytaj_stan_kasy(PamiecDzielona *pam, int *zamknieta_wyj, int *ewakuacja_wyj)
+{
+    int kod_blokady = pthread_mutex_lock(&pam->blokada_stanu);
+
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(blokada_stanu)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    if (zamknieta_wyj != NULL) {
+        *zamknieta_wyj = pam->kasa_zamknieta;
+    }
+    if (ewakuacja_wyj != NULL) {
+        *ewakuacja_wyj = pam->ewakuacja;
+    }
+
+    kod_blokady = pthread_mutex_unlock(&pam->blokada_stanu);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(blokada_stanu)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static void ustaw_kase_zamknieta(PamiecDzielona *pam)
+{
+    int kod_blokady = pthread_mutex_lock(&pam->blokada_stanu);
+
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(blokada_stanu)");
+        return;
+    }
+
+    pam->kasa_zamknieta = 1;
+
+    kod_blokady = pthread_mutex_unlock(&pam->blokada_stanu);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(blokada_stanu)");
+    }
+}
+
 static void obsluz_zlecenie_kasa(PamiecDzielona *pam, int msqid, int semid, const KomunikatIPC *komunikat)
 {
     int id_miejsca = -1;
     int id_lozy = -1;
+    int kasa_zamknieta = 0;
     double cena = 0.0;
     double prowizja = 0.0;
     int status;
 
     switch (komunikat->typ_zlecenia) {
     case ZLECENIE_ZAKUP_KASA:
+        if (odczytaj_stan_kasy(pam, &kasa_zamknieta, NULL) != BLAD_BRAK) {
+            wyslij_odpowiedz_kasa(msqid, semid, komunikat, BLAD_SYSTEMOWY, komunikat->id_miejsca, komunikat->id_lozy, 0.0, "BLAD_SYSTEMOWY");
+            break;
+        }
+        if (sprzedaz_zatrzymana || kasa_zamknieta) {
+            zaloguj_kasa(semid, "odrzucono zakup dla klienta PID %ld: sprzedaz zatrzymana (Sygnal 1)",
+                (long)komunikat->nadawca_pid);
+            wyslij_odpowiedz_kasa(msqid, semid, komunikat, BLAD_KASA_ZAMKNIETA, komunikat->id_miejsca, komunikat->id_lozy, 0.0, "KASA_ZAMKNIETA");
+            break;
+        }
         status = sprzedaj_bilet_w_kasie(pam, komunikat, &id_miejsca, &id_lozy, &cena);
         if (status == BLAD_BRAK) {
             if (id_lozy >= 0) {
@@ -455,6 +532,7 @@ int main(int argc, char *argv[])
     PamiecDzielona *pam = NULL;
     KomunikatIPC komunikat;
     int log_otwarty = 0;
+    int zalogowano_stop = 0;
     int kod_wyjscia = KOD_WYJSCIA_SUKCES;
 
     if (skonfiguruj_sygnaly_kasy() != BLAD_BRAK) {
@@ -510,6 +588,18 @@ int main(int argc, char *argv[])
 
     while (!zakoncz_prace) {
         int wynik_odbioru;
+        int ewakuacja = 0;
+
+        if (sprzedaz_zatrzymana && !zalogowano_stop) {
+            ustaw_kase_zamknieta(pam);
+            zaloguj_kasa(semid, "otrzymano SIGUSR1 (Sygnal 1 Dyrektora) - wstrzymano sprzedaz biletow");
+            zalogowano_stop = 1;
+        }
+
+        if (odczytaj_stan_kasy(pam, NULL, &ewakuacja) == BLAD_BRAK && ewakuacja) {
+            zaloguj_kasa(semid, "wykryto ewakuacje - kasa konczy prace");
+            break;
+        }
 
         memset(&komunikat, 0, sizeof(komunikat));
         wynik_odbioru = odbierz_komunikat(msqid, &komunikat, MTYPE_KASA, 0);
@@ -520,6 +610,11 @@ int main(int argc, char *argv[])
                 break;
             }
             if (kod_errno == EINTR) {
+                if (sprzedaz_zatrzymana && !zalogowano_stop) {
+                    ustaw_kase_zamknieta(pam);
+                    zaloguj_kasa(semid, "otrzymano SIGUSR1 (Sygnal 1 Dyrektora) - wstrzymano sprzedaz biletow");
+                    zalogowano_stop = 1;
+                }
                 continue;
             }
             if (kod_errno == EIDRM) {
@@ -527,6 +622,11 @@ int main(int argc, char *argv[])
                 break;
             }
             kod_wyjscia = KOD_WYJSCIA_BLAD_IPC;
+            break;
+        }
+
+        if (odczytaj_stan_kasy(pam, NULL, &ewakuacja) == BLAD_BRAK && ewakuacja) {
+            zaloguj_kasa(semid, "wykryto ewakuacje - kasa konczy prace");
             break;
         }
 
