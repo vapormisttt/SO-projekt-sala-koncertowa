@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #define INDEKS_SEM_LOGU 0
+#define SEKUND_24_GODZIN (24.0 * 3600.0)
 
 static volatile sig_atomic_t zakoncz_prace = 0;
 
@@ -297,11 +298,107 @@ odblokuj_loze_koniec:
     return BLAD_BRAK_BILETOW;
 }
 
+static int aktualizuj_statystyki_zwrotu(PamiecDzielona *pam, double kwota_zwrotu)
+{
+    int kod_blokady = pthread_mutex_lock(&pam->statystyki.blokada);
+
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    pam->statystyki.zwrocone_kasa++;
+    pam->statystyki.przychod_kasa -= kwota_zwrotu;
+
+    kod_blokady = pthread_mutex_unlock(&pam->statystyki.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static int obsluz_zwrot_do_kasy(PamiecDzielona *pam, const KomunikatIPC *zlecenie, double *kwota_zwrotu_wyj, double *prowizja_wyj)
+{
+    double czas_do_koncertu;
+    double cena_nominalna;
+    double prowizja;
+    double kwota_zwrotu;
+    int kod_blokady;
+    int blad;
+    int id_miejsca;
+
+    if (pam == NULL || zlecenie == NULL || zlecenie->nadawca_pid <= 0
+        || kwota_zwrotu_wyj == NULL || prowizja_wyj == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne argumenty obsluz_zwrot_do_kasy");
+    }
+
+    *kwota_zwrotu_wyj = 0.0;
+    *prowizja_wyj = 0.0;
+    id_miejsca = zlecenie->id_miejsca;
+
+    kod_blokady = pthread_mutex_lock(&pam->blokada_stanu);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(blokada_stanu)");
+        return BLAD_SYSTEMOWY;
+    }
+    czas_do_koncertu = pam->czas_do_koncertu_s;
+    kod_blokady = pthread_mutex_unlock(&pam->blokada_stanu);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(blokada_stanu)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    if (czas_do_koncertu < SEKUND_24_GODZIN) {
+        return BLAD_KASA_ZAMKNIETA;
+    }
+
+    blad = zablokuj_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    if (pam->miejsca[id_miejsca].status != SPRZEDANE
+        || pam->miejsca[id_miejsca].wlasciciel_pid != zlecenie->nadawca_pid) {
+        if (odblokuj_fotel(pam, id_miejsca) != BLAD_BRAK) {
+            return BLAD_SYSTEMOWY;
+        }
+        return BLAD_MIEJSCE_NIEDOSTEPNE;
+    }
+
+    cena_nominalna = pam->miejsca[id_miejsca].cena_nominalna;
+    prowizja = cena_nominalna * ((double)PROWIZJA_ZWROTU_KASA_PROCENT / 100.0);
+    kwota_zwrotu = cena_nominalna - prowizja;
+
+    pam->miejsca[id_miejsca].status = WOLNE;
+    pam->miejsca[id_miejsca].wlasciciel_pid = 0;
+
+    blad = odblokuj_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    blad = aktualizuj_statystyki_zwrotu(pam, kwota_zwrotu);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    *kwota_zwrotu_wyj = kwota_zwrotu;
+    *prowizja_wyj = prowizja;
+    return BLAD_BRAK;
+}
+
 static void obsluz_zlecenie_kasa(PamiecDzielona *pam, int msqid, int semid, const KomunikatIPC *komunikat)
 {
     int id_miejsca = -1;
     int id_lozy = -1;
     double cena = 0.0;
+    double prowizja = 0.0;
     int status;
 
     switch (komunikat->typ_zlecenia) {
@@ -322,6 +419,23 @@ static void obsluz_zlecenie_kasa(PamiecDzielona *pam, int msqid, int semid, cons
         } else {
             zaloguj_kasa(semid, "odmowa sprzedazy dla klienta PID %ld (kod=%d)", (long)komunikat->nadawca_pid, status);
             wyslij_odpowiedz_kasa(msqid, semid, komunikat, status, komunikat->id_miejsca, komunikat->id_lozy, 0.0, "MIEJSCE_NIEDOSTEPNE");
+        }
+        break;
+    case ZLECENIE_ZWROT_KASA:
+        status = obsluz_zwrot_do_kasy(pam, komunikat, &cena, &prowizja);
+        if (status == BLAD_BRAK) {
+            zaloguj_kasa(semid, "zwrot fotela id=%d przez PID %ld (zwrocono=%.2f, prowizja=%.2f)",
+                komunikat->id_miejsca, (long)komunikat->nadawca_pid, cena, prowizja);
+            wyslij_odpowiedz_kasa(msqid, semid, komunikat, status, komunikat->id_miejsca, -1, cena, "ZWROT_ZAAKCEPTOWANY");
+        } else if (status == BLAD_KASA_ZAMKNIETA) {
+            zaloguj_kasa(semid, "odrzucono zwrot fotela id=%d dla PID %ld: ponizej 24h, odsprzedaj bilet posrednikowi",
+                komunikat->id_miejsca, (long)komunikat->nadawca_pid);
+            wyslij_odpowiedz_kasa(msqid, semid, komunikat, status, komunikat->id_miejsca, -1, 0.0,
+                "ZWROT_ODRZUCONY: ponizej 24h, odsprzedaj bilet posrednikowi");
+        } else {
+            zaloguj_kasa(semid, "odrzucono zwrot fotela id=%d dla PID %ld (kod=%d)",
+                komunikat->id_miejsca, (long)komunikat->nadawca_pid, status);
+            wyslij_odpowiedz_kasa(msqid, semid, komunikat, status, komunikat->id_miejsca, -1, 0.0, "ZWROT_ODRZUCONY");
         }
         break;
     default:
