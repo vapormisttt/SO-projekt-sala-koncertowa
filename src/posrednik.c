@@ -1,0 +1,413 @@
+#include "bledy.h"
+#include "ipc_pomocnicze.h"
+#include "komunikaty.h"
+#include "logowanie.h"
+#include "sala.h"
+#include "stale.h"
+#include "struktury_ipc.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define INDEKS_SEM_LOGU 0
+
+typedef struct {
+    int id_miejsca;
+    double cena_nominalna;
+    int aktywny;
+} BiletPosrednika;
+
+static volatile sig_atomic_t zakoncz_prace = 0;
+static BiletPosrednika pula_biletow[MAKS_LICZBA_MIEJSC];
+static int liczba_w_puli = 0;
+
+static void obsluz_sygnal_zakonczenia(int sygnal)
+{
+    (void)sygnal;
+    zakoncz_prace = 1;
+}
+
+static int skonfiguruj_sygnaly_posrednika(void)
+{
+    struct sigaction akcja;
+
+    memset(&akcja, 0, sizeof(akcja));
+    akcja.sa_handler = obsluz_sygnal_zakonczenia;
+    if (sigemptyset(&akcja.sa_mask) == -1) {
+        zglos_blad_systemowy("sigemptyset");
+        return BLAD_SYSTEMOWY;
+    }
+    akcja.sa_flags = 0;
+
+    if (sigaction(SIGTERM, &akcja, NULL) == -1) {
+        zglos_blad_systemowy("sigaction(SIGTERM)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    if (sigaction(SIGINT, &akcja, NULL) == -1) {
+        zglos_blad_systemowy("sigaction(SIGINT)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static int parsuj_parametr_int(const char *tekst, int min_wartosc, int *wynik, const char *nazwa)
+{
+    char *koniec = NULL;
+    long wartosc;
+    char komunikat[ROZMIAR_BUFORA_KOMUNIKATU];
+
+    if (tekst == NULL || tekst[0] == '\0' || wynik == NULL) {
+        snprintf(komunikat, sizeof(komunikat), "niepoprawny parametr %s", nazwa);
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, komunikat);
+    }
+
+    errno = 0;
+    wartosc = strtol(tekst, &koniec, 10);
+    if (errno != 0 || koniec == tekst || *koniec != '\0' || wartosc < min_wartosc || wartosc > INT_MAX) {
+        snprintf(komunikat, sizeof(komunikat), "niepoprawna wartosc '%s' dla parametru %s", tekst, nazwa);
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, komunikat);
+    }
+
+    *wynik = (int)wartosc;
+    return BLAD_BRAK;
+}
+
+static void zaloguj_posrednik(int semid, const char *format, ...)
+{
+    char bufor[ROZMIAR_BUFORA_LOGU];
+    va_list arg;
+    int zablokowany = 0;
+
+    va_start(arg, format);
+    vsnprintf(bufor, sizeof(bufor), format, arg);
+    va_end(arg);
+
+    if (semid >= 0) {
+        if (operuj_semaforem(semid, INDEKS_SEM_LOGU, -1, 0) == BLAD_BRAK) {
+            zablokowany = 1;
+        }
+    }
+
+    zapisz_log("POSREDNIK", "%s", bufor);
+
+    if (zablokowany) {
+        operuj_semaforem(semid, INDEKS_SEM_LOGU, 1, 0);
+    }
+}
+
+static int dodaj_bilet_do_puli(int id_miejsca, double cena_nominalna)
+{
+    int i;
+
+    for (i = 0; i < MAKS_LICZBA_MIEJSC; i++) {
+        if (!pula_biletow[i].aktywny) {
+            pula_biletow[i].id_miejsca = id_miejsca;
+            pula_biletow[i].cena_nominalna = cena_nominalna;
+            pula_biletow[i].aktywny = 1;
+            liczba_w_puli++;
+            return BLAD_BRAK;
+        }
+    }
+
+    return BLAD_LIMIT_PRZEKROCZONY;
+}
+
+static int aktualizuj_stan_po_odkupie(PamiecDzielona *pam)
+{
+    int kod_blokady = pthread_mutex_lock(&pam->posrednik.blokada);
+
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(posrednik)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    pam->posrednik.liczba_biletow = liczba_w_puli;
+    pam->posrednik.czy_duza_pula = (liczba_w_puli >= pam->konfiguracja.prog_duzej_puli_posrednika) ? 1 : 0;
+
+    kod_blokady = pthread_mutex_unlock(&pam->posrednik.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(posrednik)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    kod_blokady = pthread_mutex_lock(&pam->statystyki.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    pam->statystyki.odkupione_posrednik++;
+
+    kod_blokady = pthread_mutex_unlock(&pam->statystyki.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static void wyslij_odpowiedz_posrednik(int msqid, int semid, const KomunikatIPC *zlecenie, int status, int id_miejsca, double cena, const char *opis)
+{
+    KomunikatIPC odp;
+
+    if (zlecenie->nadawca_pid <= 0) {
+        return;
+    }
+
+    memset(&odp, 0, sizeof(odp));
+    odp.typ = (long)zlecenie->nadawca_pid;
+    odp.nadawca_pid = getpid();
+    odp.typ_zlecenia = ZLECENIE_ODPOWIEDZ;
+    odp.id_miejsca = id_miejsca;
+    odp.id_lozy = -1;
+    odp.cena = cena;
+    odp.status_odpowiedzi = status;
+    if (opis != NULL) {
+        snprintf(odp.opis, sizeof(odp.opis), "%s", opis);
+    }
+
+    if (wyslij_komunikat(msqid, &odp, IPC_NOWAIT) != BLAD_BRAK) {
+        zaloguj_posrednik(semid, "nie udalo sie wyslac odpowiedzi do PID %ld (status=%d)",
+            (long)zlecenie->nadawca_pid, status);
+    }
+}
+
+static int odkup_bilet_od_klienta(PamiecDzielona *pam, const KomunikatIPC *zlecenie, double *kwota_wyj, double *prowizja_wyj)
+{
+    double czas_do_koncertu;
+    double cena_nominalna;
+    double prowizja;
+    double kwota_dla_klienta;
+    int kod_blokady;
+    int blad;
+    int id_miejsca;
+
+    if (pam == NULL || zlecenie == NULL || zlecenie->nadawca_pid <= 0
+        || kwota_wyj == NULL || prowizja_wyj == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne argumenty odkup_bilet_od_klienta");
+    }
+
+    *kwota_wyj = 0.0;
+    *prowizja_wyj = 0.0;
+    id_miejsca = zlecenie->id_miejsca;
+
+    kod_blokady = pthread_mutex_lock(&pam->blokada_stanu);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(blokada_stanu)");
+        return BLAD_SYSTEMOWY;
+    }
+    czas_do_koncertu = pam->czas_do_koncertu_s;
+    kod_blokady = pthread_mutex_unlock(&pam->blokada_stanu);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(blokada_stanu)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    if (czas_do_koncertu >= PROG_ZWROTU_KASA_GODZINY * SEKUND_W_GODZINIE) {
+        return BLAD_KASA_ZAMKNIETA;
+    }
+
+    blad = zablokuj_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    if (pam->miejsca[id_miejsca].status != SPRZEDANE
+        || pam->miejsca[id_miejsca].wlasciciel_pid != zlecenie->nadawca_pid) {
+        if (odblokuj_fotel(pam, id_miejsca) != BLAD_BRAK) {
+            return BLAD_SYSTEMOWY;
+        }
+        return BLAD_MIEJSCE_NIEDOSTEPNE;
+    }
+
+    cena_nominalna = pam->miejsca[id_miejsca].cena_nominalna;
+    prowizja = cena_nominalna * PROWIZJA_ODSPRZEDAZY_POSREDNIK;
+    kwota_dla_klienta = cena_nominalna - prowizja;
+
+    blad = dodaj_bilet_do_puli(id_miejsca, cena_nominalna);
+    if (blad != BLAD_BRAK) {
+        if (odblokuj_fotel(pam, id_miejsca) != BLAD_BRAK) {
+            return BLAD_SYSTEMOWY;
+        }
+        return blad;
+    }
+
+    pam->miejsca[id_miejsca].status = U_POSREDNIKA;
+    pam->miejsca[id_miejsca].wlasciciel_pid = getpid();
+
+    blad = odblokuj_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    blad = aktualizuj_stan_po_odkupie(pam);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    *kwota_wyj = kwota_dla_klienta;
+    *prowizja_wyj = prowizja;
+    return BLAD_BRAK;
+}
+
+static void obsluz_zlecenie_posrednik(PamiecDzielona *pam, int msqid, int semid, const KomunikatIPC *komunikat)
+{
+    double kwota = 0.0;
+    double prowizja = 0.0;
+    int status;
+
+    switch (komunikat->typ_zlecenia) {
+    case ZLECENIE_ODSPRZEDAZ_POSREDNIK:
+        status = odkup_bilet_od_klienta(pam, komunikat, &kwota, &prowizja);
+        if (status == BLAD_BRAK) {
+            zaloguj_posrednik(semid, "odkupiono bilet fotel id=%d od PID %ld (wyplacono=%.2f, prowizja=%.2f, pula=%d)",
+                komunikat->id_miejsca, (long)komunikat->nadawca_pid, kwota, prowizja, liczba_w_puli);
+            wyslij_odpowiedz_posrednik(msqid, semid, komunikat, status, komunikat->id_miejsca, kwota, "ODKUPIONO");
+        } else if (status == BLAD_KASA_ZAMKNIETA) {
+            zaloguj_posrednik(semid, "odrzucono odkup fotela id=%d od PID %ld: powyzej 24h, zwroc bilet w kasie",
+                komunikat->id_miejsca, (long)komunikat->nadawca_pid);
+            wyslij_odpowiedz_posrednik(msqid, semid, komunikat, status, komunikat->id_miejsca, 0.0,
+                "ODKUP_ODRZUCONY: powyzej 24h, zwroc bilet w kasie");
+        } else {
+            zaloguj_posrednik(semid, "odrzucono odkup fotela id=%d od PID %ld (kod=%d)",
+                komunikat->id_miejsca, (long)komunikat->nadawca_pid, status);
+            wyslij_odpowiedz_posrednik(msqid, semid, komunikat, status, komunikat->id_miejsca, 0.0, "ODKUP_ODRZUCONY");
+        }
+        break;
+    default:
+        zaloguj_posrednik(semid, "nieobslugiwane zlecenie typ=%d od PID %ld",
+            (int)komunikat->typ_zlecenia, (long)komunikat->nadawca_pid);
+        wyslij_odpowiedz_posrednik(msqid, semid, komunikat, BLAD_NIEPRAWIDLOWY_ARGUMENT, komunikat->id_miejsca, 0.0, "NIEOBSLUGIWANE_ZLECENIE");
+        break;
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    int shmid = -1;
+    int msqid = -1;
+    int semid = -1;
+    int fd_gotowosci = -1;
+    const char *sciezka_logu = NULL;
+    PamiecDzielona *pam = NULL;
+    KomunikatIPC komunikat;
+    int log_otwarty = 0;
+    int kod_wyjscia = KOD_WYJSCIA_SUKCES;
+
+    if (skonfiguruj_sygnaly_posrednika() != BLAD_BRAK) {
+        return KOD_WYJSCIA_BLAD_SYGNALU;
+    }
+
+    if (argc < 5 || argc > 6) {
+        zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "uzycie: posrednik <shmid> <msqid> <semid> <fd_gotowosci> [sciezka_logu]");
+        return KOD_WYJSCIA_BLAD_ARGUMENTOW;
+    }
+
+    if (parsuj_parametr_int(argv[1], 0, &shmid, "shmid") != BLAD_BRAK
+        || parsuj_parametr_int(argv[2], 0, &msqid, "msqid") != BLAD_BRAK
+        || parsuj_parametr_int(argv[3], 0, &semid, "semid") != BLAD_BRAK
+        || parsuj_parametr_int(argv[4], -1, &fd_gotowosci, "fd_gotowosci") != BLAD_BRAK) {
+        return KOD_WYJSCIA_BLAD_ARGUMENTOW;
+    }
+
+    pam = (PamiecDzielona *)dolacz_pamiec_dzielona(shmid, 0);
+    if (pam == NULL) {
+        kod_wyjscia = KOD_WYJSCIA_BLAD_IPC;
+        goto sprzatanie;
+    }
+
+    if (argc == 6 && argv[5][0] != '\0') {
+        sciezka_logu = argv[5];
+    } else if (pam->konfiguracja.sciezka_logu[0] != '\0') {
+        sciezka_logu = pam->konfiguracja.sciezka_logu;
+    } else {
+        sciezka_logu = DOMYSLNA_SCIEZKA_LOGU;
+    }
+
+    if (otworz_plik_logow(sciezka_logu) != BLAD_BRAK) {
+        kod_wyjscia = KOD_WYJSCIA_BLAD_IO;
+        goto sprzatanie;
+    }
+    log_otwarty = 1;
+
+    zaloguj_posrednik(semid, "proces uruchomiony (shmid=%d, msqid=%d, semid=%d)", shmid, msqid, semid);
+
+    if (fd_gotowosci >= 0) {
+        if (zglos_gotowosc_procesu(fd_gotowosci, getpid()) != BLAD_BRAK) {
+            kod_wyjscia = KOD_WYJSCIA_BLAD_IPC;
+            goto sprzatanie;
+        }
+        if (zamknij_deskryptor_kanalu(fd_gotowosci) != BLAD_BRAK) {
+            fd_gotowosci = -1;
+            kod_wyjscia = KOD_WYJSCIA_BLAD_IO;
+            goto sprzatanie;
+        }
+        fd_gotowosci = -1;
+    }
+
+    while (!zakoncz_prace) {
+        int wynik_odbioru;
+
+        memset(&komunikat, 0, sizeof(komunikat));
+        wynik_odbioru = odbierz_komunikat(msqid, &komunikat, MTYPE_POSREDNIK, 0);
+        if (wynik_odbioru != BLAD_BRAK) {
+            int kod_errno = errno;
+
+            if (kod_errno == EINTR && zakoncz_prace) {
+                break;
+            }
+            if (kod_errno == EINTR) {
+                continue;
+            }
+            if (kod_errno == EIDRM) {
+                zaloguj_posrednik(semid, "kolejka komunikatow usunieta - koncze prace");
+                break;
+            }
+            kod_wyjscia = KOD_WYJSCIA_BLAD_IPC;
+            break;
+        }
+
+        if (komunikat.typ_zlecenia == ZLECENIE_ZAMKNIJ) {
+            zaloguj_posrednik(semid, "otrzymano ZLECENIE_ZAMKNIJ od PID %ld", (long)komunikat.nadawca_pid);
+            break;
+        }
+
+        obsluz_zlecenie_posrednik(pam, msqid, semid, &komunikat);
+    }
+
+sprzatanie:
+    if (fd_gotowosci >= 0) {
+        if (zamknij_deskryptor_kanalu(fd_gotowosci) != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
+            kod_wyjscia = KOD_WYJSCIA_BLAD_IO;
+        }
+    }
+    if (log_otwarty) {
+        zaloguj_posrednik(semid, "zakonczenie pracy (kod=%d, pula=%d)", kod_wyjscia, liczba_w_puli);
+        if (zamknij_plik_logow() != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
+            kod_wyjscia = KOD_WYJSCIA_BLAD_IO;
+        }
+    }
+    if (pam != NULL) {
+        if (odlacz_pamiec_dzielona(pam) != BLAD_BRAK && kod_wyjscia == KOD_WYJSCIA_SUKCES) {
+            kod_wyjscia = KOD_WYJSCIA_BLAD_IPC;
+        }
+    }
+
+    return kod_wyjscia;
+}
