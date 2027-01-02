@@ -121,7 +121,7 @@ static int dodaj_bilet_do_puli(int id_miejsca, double cena_nominalna)
     return BLAD_LIMIT_PRZEKROCZONY;
 }
 
-static int aktualizuj_stan_po_odkupie(PamiecDzielona *pam)
+static int aktualizuj_stan_posrednika(PamiecDzielona *pam, double mnoznik)
 {
     int kod_blokady = pthread_mutex_lock(&pam->posrednik.blokada);
 
@@ -133,12 +133,58 @@ static int aktualizuj_stan_po_odkupie(PamiecDzielona *pam)
 
     pam->posrednik.liczba_biletow = liczba_w_puli;
     pam->posrednik.czy_duza_pula = (liczba_w_puli >= pam->konfiguracja.prog_duzej_puli_posrednika) ? 1 : 0;
+    pam->posrednik.mnoznik_ceny = mnoznik;
 
     kod_blokady = pthread_mutex_unlock(&pam->posrednik.blokada);
     if (kod_blokady != 0) {
         errno = kod_blokady;
         zglos_blad_systemowy("pthread_mutex_unlock(posrednik)");
         return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
+static int oblicz_cene_posrednika(PamiecDzielona *pam, double cena_nominalna, double *mnoznik_wyj, double *cena_wyj)
+{
+    int pelna;
+    double mnoznik;
+    int blad;
+
+    if (pam == NULL || cena_nominalna < 0.0) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne argumenty oblicz_cene_posrednika");
+    }
+
+    pelna = czy_sala_pelna(pam);
+    if (pelna < 0) {
+        return pelna;
+    }
+
+    mnoznik = pelna ? MNOZNIK_CENY_POSREDNIK_PELNA : MNOZNIK_CENY_POSREDNIK_WOLNE;
+
+    blad = aktualizuj_stan_posrednika(pam, mnoznik);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    if (mnoznik_wyj != NULL) {
+        *mnoznik_wyj = mnoznik;
+    }
+    if (cena_wyj != NULL) {
+        *cena_wyj = cena_nominalna * mnoznik;
+    }
+
+    return BLAD_BRAK;
+}
+
+static int aktualizuj_stan_po_odkupie(PamiecDzielona *pam)
+{
+    double mnoznik = MNOZNIK_CENY_POSREDNIK_WOLNE;
+    int blad = oblicz_cene_posrednika(pam, 0.0, &mnoznik, NULL);
+    int kod_blokady;
+
+    if (blad != BLAD_BRAK) {
+        return blad;
     }
 
     kod_blokady = pthread_mutex_lock(&pam->statystyki.blokada);
@@ -347,6 +393,13 @@ int main(int argc, char *argv[])
     log_otwarty = 1;
 
     zaloguj_posrednik(semid, "proces uruchomiony (shmid=%d, msqid=%d, semid=%d)", shmid, msqid, semid);
+
+    {
+        double mnoznik_startowy = MNOZNIK_CENY_POSREDNIK_WOLNE;
+        if (oblicz_cene_posrednika(pam, 0.0, &mnoznik_startowy, NULL) == BLAD_BRAK) {
+            zaloguj_posrednik(semid, "poczatkowy mnoznik ceny=%.2f", mnoznik_startowy);
+        }
+    }
 
     if (fd_gotowosci >= 0) {
         if (zglos_gotowosc_procesu(fd_gotowosci, getpid()) != BLAD_BRAK) {
