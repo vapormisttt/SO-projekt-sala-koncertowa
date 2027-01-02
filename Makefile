@@ -1,6 +1,6 @@
 CC := gcc
 CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -D_XOPEN_SOURCE=700 -pthread -Iinclude
-LDFLAGS := -pthread
+LDFLAGS := -pthread -lm
 
 KAT_SRC := src
 KAT_WSPOLNE := $(KAT_SRC)/wspolne

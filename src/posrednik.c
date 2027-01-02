@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -167,15 +168,32 @@ static int pobierz_biezacy_gong(PamiecDzielona *pam, NumerGongu *gong_wyj)
     return BLAD_BRAK;
 }
 
+static double zaokraglij_do_groszy(double kwota)
+{
+    double wynik;
+
+    if (!isfinite(kwota) || kwota < 0.0) {
+        return 0.0;
+    }
+
+    wynik = round(kwota * 100.0) / 100.0;
+    if (wynik < 0.0) {
+        wynik = 0.0;
+    }
+
+    return wynik;
+}
+
 static int oblicz_cene_posrednika(PamiecDzielona *pam, double cena_nominalna, double *mnoznik_wyj, double *cena_wyj)
 {
     int pelna;
     int duza_pula;
     NumerGongu gong = BRAK_GONGU;
     double mnoznik;
+    double cena;
     int blad;
 
-    if (pam == NULL || cena_nominalna < 0.0) {
+    if (pam == NULL || !isfinite(cena_nominalna) || cena_nominalna < 0.0) {
         return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne argumenty oblicz_cene_posrednika");
     }
 
@@ -200,16 +218,26 @@ static int oblicz_cene_posrednika(PamiecDzielona *pam, double cena_nominalna, do
         mnoznik *= (1.0 - OBNIZKA_GONG_1) * (1.0 - OBNIZKA_GONG_2);
     }
 
+    if (!isfinite(mnoznik) || mnoznik < 0.0) {
+        mnoznik = 0.0;
+    }
+
     blad = aktualizuj_stan_posrednika(pam, mnoznik);
     if (blad != BLAD_BRAK) {
         return blad;
     }
 
+    cena = cena_nominalna * mnoznik;
+    if (cena < 0.0) {
+        cena = 0.0;
+    }
+    cena = zaokraglij_do_groszy(cena);
+
     if (mnoznik_wyj != NULL) {
         *mnoznik_wyj = mnoznik;
     }
     if (cena_wyj != NULL) {
-        *cena_wyj = cena_nominalna * mnoznik;
+        *cena_wyj = cena;
     }
 
     return BLAD_BRAK;
@@ -431,8 +459,8 @@ static int odkup_bilet_od_klienta(PamiecDzielona *pam, const KomunikatIPC *zlece
     }
 
     cena_nominalna = pam->miejsca[id_miejsca].cena_nominalna;
-    prowizja = cena_nominalna * PROWIZJA_ODSPRZEDAZY_POSREDNIK;
-    kwota_dla_klienta = cena_nominalna - prowizja;
+    prowizja = zaokraglij_do_groszy(cena_nominalna * PROWIZJA_ODSPRZEDAZY_POSREDNIK);
+    kwota_dla_klienta = zaokraglij_do_groszy(cena_nominalna - prowizja);
 
     blad = dodaj_bilet_do_puli(id_miejsca, cena_nominalna);
     if (blad != BLAD_BRAK) {
