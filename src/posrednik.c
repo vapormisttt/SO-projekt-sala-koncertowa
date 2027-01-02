@@ -145,9 +145,33 @@ static int aktualizuj_stan_posrednika(PamiecDzielona *pam, double mnoznik)
     return BLAD_BRAK;
 }
 
+static int pobierz_biezacy_gong(PamiecDzielona *pam, NumerGongu *gong_wyj)
+{
+    int kod_blokady = pthread_mutex_lock(&pam->blokada_stanu);
+
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(blokada_stanu)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    *gong_wyj = pam->biezacy_gong;
+
+    kod_blokady = pthread_mutex_unlock(&pam->blokada_stanu);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(blokada_stanu)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    return BLAD_BRAK;
+}
+
 static int oblicz_cene_posrednika(PamiecDzielona *pam, double cena_nominalna, double *mnoznik_wyj, double *cena_wyj)
 {
     int pelna;
+    int duza_pula;
+    NumerGongu gong = BRAK_GONGU;
     double mnoznik;
     int blad;
 
@@ -160,7 +184,21 @@ static int oblicz_cene_posrednika(PamiecDzielona *pam, double cena_nominalna, do
         return pelna;
     }
 
+    blad = pobierz_biezacy_gong(pam, &gong);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    duza_pula = (liczba_w_puli >= pam->konfiguracja.prog_duzej_puli_posrednika) ? 1 : 0;
     mnoznik = pelna ? MNOZNIK_CENY_POSREDNIK_PELNA : MNOZNIK_CENY_POSREDNIK_WOLNE;
+
+    if (gong == GONG_3) {
+        mnoznik = 0.0;
+    } else if (duza_pula && gong == GONG_1) {
+        mnoznik *= (1.0 - OBNIZKA_GONG_1);
+    } else if (duza_pula && gong == GONG_2) {
+        mnoznik *= (1.0 - OBNIZKA_GONG_1) * (1.0 - OBNIZKA_GONG_2);
+    }
 
     blad = aktualizuj_stan_posrednika(pam, mnoznik);
     if (blad != BLAD_BRAK) {
@@ -174,6 +212,116 @@ static int oblicz_cene_posrednika(PamiecDzielona *pam, double cena_nominalna, do
         *cena_wyj = cena_nominalna * mnoznik;
     }
 
+    return BLAD_BRAK;
+}
+
+static int znajdz_bilet_w_puli(int preferowane_id)
+{
+    int i;
+
+    if (preferowane_id >= 0) {
+        for (i = 0; i < MAKS_LICZBA_MIEJSC; i++) {
+            if (pula_biletow[i].aktywny && pula_biletow[i].id_miejsca == preferowane_id) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    for (i = 0; i < MAKS_LICZBA_MIEJSC; i++) {
+        if (pula_biletow[i].aktywny) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+static int sprzedaj_bilet_posrednika(PamiecDzielona *pam, const KomunikatIPC *zlecenie, int *id_miejsca_wyj, double *cena_wyj, int *czy_darmowy_wyj)
+{
+    int indeks;
+    int id_miejsca;
+    double cena_nominalna;
+    double cena_koncowa = 0.0;
+    double mnoznik = 0.0;
+    int kod_blokady;
+    int blad;
+
+    if (pam == NULL || zlecenie == NULL || zlecenie->nadawca_pid <= 0
+        || id_miejsca_wyj == NULL || cena_wyj == NULL || czy_darmowy_wyj == NULL) {
+        return zglos_wyjatek(BLAD_NIEPRAWIDLOWY_ARGUMENT, "niepoprawne argumenty sprzedaj_bilet_posrednika");
+    }
+
+    *id_miejsca_wyj = -1;
+    *cena_wyj = 0.0;
+    *czy_darmowy_wyj = 0;
+
+    indeks = znajdz_bilet_w_puli(zlecenie->id_miejsca);
+    if (indeks < 0) {
+        return BLAD_BRAK_BILETOW;
+    }
+
+    id_miejsca = pula_biletow[indeks].id_miejsca;
+    cena_nominalna = pula_biletow[indeks].cena_nominalna;
+
+    blad = oblicz_cene_posrednika(pam, cena_nominalna, &mnoznik, &cena_koncowa);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    blad = zablokuj_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    if (pam->miejsca[id_miejsca].status != U_POSREDNIKA) {
+        if (odblokuj_fotel(pam, id_miejsca) != BLAD_BRAK) {
+            return BLAD_SYSTEMOWY;
+        }
+        return BLAD_MIEJSCE_NIEDOSTEPNE;
+    }
+
+    pam->miejsca[id_miejsca].status = SPRZEDANE;
+    pam->miejsca[id_miejsca].wlasciciel_pid = zlecenie->nadawca_pid;
+
+    blad = odblokuj_fotel(pam, id_miejsca);
+    if (blad != BLAD_BRAK) {
+        return blad;
+    }
+
+    pula_biletow[indeks].id_miejsca = -1;
+    pula_biletow[indeks].cena_nominalna = 0.0;
+    pula_biletow[indeks].aktywny = 0;
+    if (liczba_w_puli > 0) {
+        liczba_w_puli--;
+    }
+
+    oblicz_cene_posrednika(pam, 0.0, NULL, NULL);
+
+    kod_blokady = pthread_mutex_lock(&pam->statystyki.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_lock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    if (cena_koncowa == 0.0) {
+        pam->statystyki.rozdane_za_darmo++;
+        *czy_darmowy_wyj = 1;
+    } else {
+        pam->statystyki.sprzedane_posrednik++;
+        pam->statystyki.przychod_posrednik += cena_koncowa;
+    }
+
+    kod_blokady = pthread_mutex_unlock(&pam->statystyki.blokada);
+    if (kod_blokady != 0) {
+        errno = kod_blokady;
+        zglos_blad_systemowy("pthread_mutex_unlock(statystyki)");
+        return BLAD_SYSTEMOWY;
+    }
+
+    *id_miejsca_wyj = id_miejsca;
+    *cena_wyj = cena_koncowa;
     return BLAD_BRAK;
 }
 
@@ -316,6 +464,9 @@ static void obsluz_zlecenie_posrednik(PamiecDzielona *pam, int msqid, int semid,
 {
     double kwota = 0.0;
     double prowizja = 0.0;
+    double mnoznik = 0.0;
+    int id_miejsca = -1;
+    int czy_darmowy = 0;
     int status;
 
     switch (komunikat->typ_zlecenia) {
@@ -334,6 +485,32 @@ static void obsluz_zlecenie_posrednik(PamiecDzielona *pam, int msqid, int semid,
             zaloguj_posrednik(semid, "odrzucono odkup fotela id=%d od PID %ld (kod=%d)",
                 komunikat->id_miejsca, (long)komunikat->nadawca_pid, status);
             wyslij_odpowiedz_posrednik(msqid, semid, komunikat, status, komunikat->id_miejsca, 0.0, "ODKUP_ODRZUCONY");
+        }
+        break;
+    case ZLECENIE_ZAKUP_POSREDNIK:
+        status = sprzedaj_bilet_posrednika(pam, komunikat, &id_miejsca, &kwota, &czy_darmowy);
+        if (status == BLAD_BRAK) {
+            if (czy_darmowy) {
+                zaloguj_posrednik(semid, "rozdano za darmo bilet fotel id=%d klientowi PID %ld (cena=0.00, pula=%d)",
+                    id_miejsca, (long)komunikat->nadawca_pid, liczba_w_puli);
+                wyslij_odpowiedz_posrednik(msqid, semid, komunikat, status, id_miejsca, 0.0, "ROZDANO_ZA_DARMO");
+            } else {
+                zaloguj_posrednik(semid, "odsprzedano bilet fotel id=%d klientowi PID %ld (cena=%.2f, pula=%d)",
+                    id_miejsca, (long)komunikat->nadawca_pid, kwota, liczba_w_puli);
+                wyslij_odpowiedz_posrednik(msqid, semid, komunikat, status, id_miejsca, kwota, "SPRZEDANO_POSREDNIK");
+            }
+        } else if (status == BLAD_BRAK_BILETOW) {
+            zaloguj_posrednik(semid, "brak biletow w puli dla klienta PID %ld", (long)komunikat->nadawca_pid);
+            wyslij_odpowiedz_posrednik(msqid, semid, komunikat, status, -1, 0.0, "BRAK_BILETOW");
+        } else {
+            zaloguj_posrednik(semid, "odmowa sprzedazy biletu dla PID %ld (kod=%d)", (long)komunikat->nadawca_pid, status);
+            wyslij_odpowiedz_posrednik(msqid, semid, komunikat, status, komunikat->id_miejsca, 0.0, "SPRZEDAZ_ODRZUCONA");
+        }
+        break;
+    case ZLECENIE_GONG:
+        status = oblicz_cene_posrednika(pam, 0.0, &mnoznik, NULL);
+        if (status == BLAD_BRAK) {
+            zaloguj_posrednik(semid, "zaktualizowano wycene po gongu (pula=%d, mnoznik=%.4f)", liczba_w_puli, mnoznik);
         }
         break;
     default:
